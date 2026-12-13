@@ -9,13 +9,16 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"ssl-center/internal/auth"
+	"ssl-center/internal/config"
 	"ssl-center/internal/crypto"
 	"ssl-center/internal/model"
 )
@@ -272,13 +275,17 @@ func (g *gzipResponseWriter) shouldBypass(status int) bool {
 		return true
 	}
 	h := g.ResponseWriter.Header()
-	if h.Get("Content-Encoding") != "" || h.Get("Content-Range") != "" {
+	if n, err := strconv.Atoi(h.Get("Content-Length")); err == nil && n < 1024 {
+		return true
+	}
+	if h.Get("Content-Encoding") != "" || h.Get("Content-Range") != "" || h.Get("Content-Disposition") != "" {
 		return true
 	}
 	ct := strings.ToLower(h.Get("Content-Type"))
 	switch {
 	case strings.Contains(ct, "text/event-stream"),
 		strings.Contains(ct, "application/zip"),
+		strings.Contains(ct, "application/octet-stream"),
 		strings.Contains(ct, "application/gzip"),
 		strings.Contains(ct, "application/x-gzip"),
 		strings.HasPrefix(ct, "image/") && !strings.Contains(ct, "image/svg+xml"):
@@ -354,7 +361,7 @@ func GzipMiddleware() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodHead ||
-				!strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") ||
+				!acceptsGzip(r) ||
 				strings.HasSuffix(r.URL.Path, "/stream") ||
 				strings.HasSuffix(r.URL.Path, "/bundle.zip") ||
 				r.URL.Path == "/api/v1/backup/export" {
@@ -364,6 +371,46 @@ func GzipMiddleware() func(http.Handler) http.Handler {
 			grw := &gzipResponseWriter{ResponseWriter: w}
 			defer grw.close()
 			next.ServeHTTP(grw, r)
+		})
+	}
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, coding := range strings.Split(strings.ToLower(r.Header.Get("Accept-Encoding")), ",") {
+		name, opts, _ := strings.Cut(strings.TrimSpace(coding), ";")
+		if strings.TrimSpace(name) != "gzip" {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(opts), "q=") {
+			q, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(opts), "q=")), 64)
+			return err == nil && q > 0
+		}
+		return true
+	}
+	return false
+}
+
+// Only the immediate TCP peer can supply proxy headers. With no allowlist,
+// preserve the legacy TRUST_PROXY and COOKIE_SECURE behavior.
+func restrictProxyHeaders(cfg *config.Config) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if cfg == nil || len(cfg.TrustedProxyCIDRs) == 0 {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			peer, err := netip.ParseAddrPort(r.RemoteAddr)
+			if err == nil && cfg.TrustProxy {
+				for _, network := range cfg.TrustedProxyCIDRs {
+					if network.Contains(peer.Addr().Unmap()) {
+						next.ServeHTTP(w, r)
+						return
+					}
+				}
+			}
+			r.Header.Del("X-Forwarded-For")
+			r.Header.Del("X-Real-IP")
+			r.Header.Del("X-Forwarded-Proto")
+			next.ServeHTTP(w, r)
 		})
 	}
 }

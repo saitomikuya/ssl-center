@@ -2,6 +2,9 @@ package api
 
 import (
 	"net/http"
+	"time"
+
+	"ssl-center/internal/acme"
 
 	"ssl-center/internal/db"
 	"ssl-center/internal/model"
@@ -9,7 +12,8 @@ import (
 
 // DashboardHandler serves GET /api/v1/dashboard.
 type DashboardHandler struct {
-	db *db.DB
+	loc *time.Location
+	db  *db.DB
 }
 
 // NewDashboardHandler constructs a DashboardHandler.
@@ -36,28 +40,32 @@ func (h *DashboardHandler) Get(w http.ResponseWriter, r *http.Request) {
 		recentEvents = make([]model.AuditEvent, 0)
 	}
 
-	cas, err := h.db.ListCAAccounts(ctx)
+	settings, err := h.db.GetSettingsDTO(ctx)
 	if err != nil {
 		MapDBError(w, err)
 		return
 	}
-	dnss, err := h.db.ListDNSCredentials(ctx)
+	loc := h.loc
+	if loc == nil {
+		loc = time.UTC
+	}
+	next := acme.NextInspectTime(time.Now(), settings.InspectTime, loc)
+	attention, err := h.db.Attention(ctx, next, loc.String(), settings.RenewBeforeDays)
 	if err != nil {
 		MapDBError(w, err)
 		return
 	}
-
 	checklist := []model.ChecklistItem{
 		{
 			Key:   "ca_account",
 			Title: "配置 CA 签发账户",
-			Done:  len(cas) > 0,
+			Done:  attention.CA,
 			Href:  "/credentials",
 		},
 		{
 			Key:   "dns_credential",
 			Title: "配置 DNS 解析凭据",
-			Done:  len(dnss) > 0,
+			Done:  attention.DNS,
 			Href:  "/credentials?tab=dns",
 		},
 		{
@@ -80,7 +88,7 @@ func (h *DashboardHandler) Get(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	OK(w, model.DashboardResponse{
+	OK(w, model.DashboardResponse{Attention: attention,
 		CertStats:       certStats,
 		HostStats:       hostStats,
 		DeploymentStats: deployStats,

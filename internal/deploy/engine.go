@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
 	pathpkg "path"
 	"path/filepath"
 	"strconv"
@@ -18,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"ssl-center/internal/artifacts"
+	"ssl-center/internal/config"
 	"ssl-center/internal/crypto"
 	"ssl-center/internal/db"
 	"ssl-center/internal/model"
@@ -34,6 +35,7 @@ type Engine struct {
 	redactor   *crypto.SecretRedactor
 	logger     *slog.Logger
 	httpClient *http.Client
+	workers    chan struct{}
 }
 
 // NewEngine constructs a push deployment engine.
@@ -44,7 +46,7 @@ func NewEngine(database *db.DB, transport model.RemoteTransport, notifier model.
 		notifier:   notifier,
 		redactor:   redactor,
 		logger:     logger,
-		httpClient: &http.Client{Timeout: 15 * time.Second},
+		httpClient: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, workers: make(chan struct{}, 6),
 	}
 }
 
@@ -77,25 +79,38 @@ func (e *Engine) FanoutCertificate(ctx context.Context, certID int64, triggerTyp
 	}
 
 	type targetOutcome struct {
-		dep model.Deployment
-		err error
+		dep      model.Deployment
+		verified bool
+		err      error
 	}
 	outcomes := make([]targetOutcome, len(enabled))
 	var wg sync.WaitGroup
 
-	for i := range enabled {
+	// Limit queued goroutines as well as simultaneous transport sessions.
+	indices := make(chan int)
+	for range min(len(enabled), cap(e.workers)) {
 		wg.Add(1)
-		go func(idx int, dep model.Deployment) {
+		go func() {
 			defer wg.Done()
-			// Per-target failure isolation: each target runs independently without cancelling siblings.
-			_, deployErr := e.deployOne(ctx, cert, &dep, triggerType, certJobID, false)
-			outcomes[idx] = targetOutcome{dep: dep, err: deployErr}
-		}(i, enabled[i])
+			for idx := range indices {
+				dep := enabled[idx]
+				entry, deployErr := e.deployOne(ctx, cert, &dep, triggerType, certJobID, false)
+				outcomes[idx] = targetOutcome{dep: dep, err: deployErr, verified: entry != nil && entry.TLSVerified}
+			}
+		}()
 	}
+	for idx := range enabled {
+		indices <- idx
+	}
+	close(indices)
 	wg.Wait()
 
 	var errMsgs []string
+	verified := 0
 	for _, out := range outcomes {
+		if out.verified {
+			verified++
+		}
 		if out.err != nil {
 			errMsgs = append(errMsgs, fmt.Sprintf("%s (id=%d): %v", out.dep.Name, out.dep.ID, out.err))
 		}
@@ -109,14 +124,14 @@ func (e *Engine) FanoutCertificate(ctx context.Context, certID int64, triggerTyp
 		Event:   model.WebhookEventCertDeployed,
 		Level:   model.AuditLevelInfo,
 		Title:   "Certificate deployed to all targets",
-		Message: fmt.Sprintf("Certificate %s deployed to %d target(s)", cert.Domain, len(enabled)),
+		Message: fmt.Sprintf("Certificate %s written to %d target(s), TLS verified on %d", cert.Domain, len(enabled), verified),
 		Certificate: &model.WebhookCertRef{
 			ID:     cert.ID,
 			Domain: cert.Domain,
 		},
 		Metadata: map[string]any{
 			"trigger_type": triggerType,
-			"target_count": len(enabled),
+			"target_count": len(enabled), "verified": verified,
 		},
 	})
 
@@ -129,6 +144,13 @@ func (e *Engine) DeployTarget(ctx context.Context, deploymentID int64, triggerTy
 	if err != nil {
 		return nil, err
 	}
+	release, err := e.db.Operations.Acquire(ctx, "certificate", dep.CertificateID, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
+	defer cancel()
 	cert, err := e.db.GetCertificate(ctx, dep.CertificateID)
 	if err != nil {
 		return nil, err
@@ -147,18 +169,47 @@ func (e *Engine) deployOne(
 	certJobID *int64,
 	emitSuccessEvent bool,
 ) (*model.DeployLog, error) {
+	release, err := e.db.Operations.Acquire(ctx, "deployment", dep.ID, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	dep, err = e.db.GetDeployment(ctx, dep.ID)
+	if err != nil {
+		return nil, err
+	}
+	if dep.RecoveryPending {
+		return nil, db.ErrPendingRecovery
+	}
+	if cert.NeedsReview || (triggerType == model.TriggerAuto && !dep.Enabled) {
+		return nil, db.ErrBusy
+	}
+	hostLock, err := e.db.Operations.Acquire(ctx, "host", dep.HostID, true)
+	if err != nil {
+		return nil, err
+	}
+	defer hostLock()
+	if err := e.db.CheckRecovery(ctx, dep.HostID, 0); err != nil {
+		return nil, err
+	}
+	select {
+	case e.workers <- struct{}{}:
+		defer func() { <-e.workers }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	host, err := e.db.GetHost(ctx, dep.HostID)
 	if err != nil {
 		return nil, err
 	}
 
-	fullchainBytes, privkeyBytes, issuerBytes, expectedFP, err := loadCertificateFiles(cert)
+	fullchainBytes, privkeyBytes, issuerBytes, expectedFP, err := e.loadCertificateFiles(cert)
 	if err != nil {
 		return nil, err
 	}
 
 	logEntry := &model.DeployLog{
-		DeploymentID:  dep.ID,
+		DeploymentID: dep.ID, ExpectedFingerprint: expectedFP,
 		CertificateID: cert.ID,
 		HostID:        host.ID,
 		CertJobID:     certJobID,
@@ -170,7 +221,10 @@ func (e *Engine) deployOne(
 		return nil, err
 	}
 	isInitialDeploy := dep.LastDeployedAt == nil
-	_ = e.db.UpdateDeploymentStatus(ctx, dep.ID, model.JobStatusRunning, dep.LastCertFingerprint, "", nil)
+	if err := e.db.UpdateDeploymentStatus(ctx, dep.ID, model.JobStatusRunning, dep.LastCertFingerprint, "", nil); err != nil {
+		return nil, err
+	}
+	finalCtx := context.WithoutCancel(ctx)
 
 	finishFail := func(errMsg string, exitCode *int, stdout, stderr string, tlsVerified bool, tlsObservedFP string) (*model.DeployLog, error) {
 		now := time.Now().UTC()
@@ -187,8 +241,8 @@ func (e *Engine) deployOne(
 		logEntry.ErrorMessage = errMsg
 		logEntry.FinishedAt = &now
 
-		_ = e.db.UpdateDeployLog(ctx, logEntry)
-		_ = e.db.UpdateDeploymentStatus(ctx, dep.ID, model.JobStatusFailed, dep.LastCertFingerprint, errMsg, nil)
+		_ = e.db.UpdateDeployLog(finalCtx, logEntry)
+		_ = e.db.UpdateDeploymentStatus(finalCtx, dep.ID, model.JobStatusFailed, dep.LastCertFingerprint, errMsg, nil)
 
 		e.emitEvent(ctx, model.WebhookEvent{
 			Event:   model.WebhookEventDeployFailed,
@@ -214,6 +268,9 @@ func (e *Engine) deployOne(
 		return logEntry, errors.New(errMsg)
 	}
 
+	if err := e.db.CheckDeploymentPaths(ctx, dep); err != nil {
+		return finishFail(err.Error(), nil, "", "", false, "")
+	}
 	fullchainPath, privkeyPath, issuerPath := resolveDeploymentPaths(cert, dep, host)
 	if fullchainPath == "" || privkeyPath == "" {
 		return finishFail("deployment fullchain_path and privkey_path must not be empty", nil, "", "", false, "")
@@ -227,32 +284,65 @@ func (e *Engine) deployOne(
 		stdout    string
 		stderr    string
 		reloadErr error
-		writeErr  error
 	)
-	_ = model.WithTransportSession(ctx, e.transport, host, func(sCtx context.Context) error {
-		if err := e.transport.WriteFileAtomic(sCtx, host, fullchainPath, fullchainBytes, certMode); err != nil {
-			writeErr = fmt.Errorf("write fullchain %s: %w", fullchainPath, err)
-			return writeErr
-		}
-		if err := e.transport.WriteFileAtomic(sCtx, host, privkeyPath, privkeyBytes, keyMode); err != nil {
-			writeErr = fmt.Errorf("write privkey %s: %w", privkeyPath, err)
-			return writeErr
-		}
-		if issuerPath != "" && len(issuerBytes) > 0 {
-			if err := e.transport.WriteFileAtomic(sCtx, host, issuerPath, issuerBytes, certMode); err != nil {
-				writeErr = fmt.Errorf("write issuer %s: %w", issuerPath, err)
-				return writeErr
+	pub := publication{HostID: host.ID, DeploymentID: dep.ID, Files: []outputFile{
+		{Path: fullchainPath, Mode: certMode, data: fullchainBytes}, {Path: privkeyPath, Mode: keyMode, data: privkeyBytes},
+	}}
+	if issuerPath != "" {
+		pub.Files = append(pub.Files, outputFile{Path: issuerPath, Mode: certMode, data: issuerBytes})
+	}
+	err = model.WithTransportSession(ctx, e.transport, host, func(sCtx context.Context) error {
+		// Fail before preparing any file if the admin endpoint or the
+		// configuration cannot be used. A failed preflight is not a rollback.
+		var admin *http.Request
+		var configuration []byte
+		if dep.ReloadMode == model.ReloadModeCaddyAdminAPI {
+			var err error
+			admin, configuration, err = e.prepareAdminReload(sCtx, dep, host)
+			if err != nil {
+				return err
 			}
 		}
-
-		exitCode, stdout, stderr, reloadErr = e.executeReload(sCtx, cert, dep, host, fullchainPath, privkeyPath)
-		return nil
+		if err := pub.stage(sCtx, e, host); err != nil {
+			return err
+		}
+		if err := pub.install(sCtx, e, host); err != nil {
+			return err
+		}
+		if err := pub.cleanup(sCtx, e, host); err != nil {
+			return err
+		}
+		if admin != nil {
+			current, err := e.transport.ReadFile(sCtx, host, host.CaddyHostCaddyfile)
+			if err != nil || !bytes.Equal(current, configuration) {
+				return errors.New("Caddy 配置发生变化，本次不重载")
+			}
+		}
+		pub.Reload = dep.ReloadMode != model.ReloadModeNone
+		if err := pub.persist(sCtx, e); err != nil {
+			return err
+		}
+		if admin != nil {
+			exitCode, stdout, stderr, reloadErr = e.sendAdminReload(admin)
+		} else {
+			exitCode, stdout, stderr, reloadErr = e.executeReload(sCtx, cert, dep, host, fullchainPath, privkeyPath)
+		}
+		return reloadErr
 	})
-	if writeErr != nil {
-		return finishFail(writeErr.Error(), nil, "", "", false, "")
+	if err != nil {
+		rbCtx, cancel := context.WithTimeout(finalCtx, 90*time.Second)
+		defer cancel()
+		if current, getErr := e.db.GetDeployment(rbCtx, dep.ID); getErr == nil && current.RecoveryPending {
+			if rbErr := pub.restore(rbCtx, e, cert, dep, host); rbErr != nil {
+				err = fmt.Errorf("%w；自动恢复未完成，已阻止后续推送，请核实：%v", err, rbErr)
+			} else {
+				err = fmt.Errorf("%w；已恢复原文件", err)
+			}
+		}
+		return finishFail(err.Error(), exitCode, stdout, stderr, false, "")
 	}
-	if reloadErr != nil {
-		return finishFail(reloadErr.Error(), exitCode, stdout, stderr, false, "")
+	if err := e.db.SetRecovery(finalCtx, dep.ID, ""); err != nil {
+		return finishFail("文件已写入，无法确认恢复记录状态", exitCode, stdout, stderr, false, "")
 	}
 
 	tlsVerified := false
@@ -288,19 +378,28 @@ func (e *Engine) deployOne(
 	logEntry.ErrorMessage = tlsWarning
 	logEntry.FinishedAt = &now
 
-	if err := e.db.UpdateDeployLog(ctx, logEntry); err != nil {
+	if err := e.db.UpdateDeployLog(finalCtx, logEntry); err != nil {
 		return logEntry, err
 	}
-	if err := e.db.UpdateDeploymentStatus(ctx, dep.ID, model.JobStatusSuccess, deployedFP, tlsWarning, &now); err != nil {
+	state := "unverified"
+	switch {
+	case tlsVerified:
+		state = "verified"
+	case dep.TLSVerifyEnabled:
+		state = "awaiting_verification"
+	case dep.ReloadMode == model.ReloadModeNone:
+		state = "written"
+	}
+	if err := e.db.UpdateDeploymentStatus(finalCtx, dep.ID, model.JobStatusSuccess, deployedFP, tlsWarning, &now, state); err != nil {
 		return logEntry, err
 	}
 
 	if emitSuccessEvent {
 		e.emitEvent(ctx, model.WebhookEvent{
-			Event:   model.WebhookEventCertDeployed,
-			Level:   model.AuditLevelInfo,
-			Title:   "Certificate deployed",
-			Message: fmt.Sprintf("Deployment %q for %s on host %q succeeded", dep.Name, cert.Domain, host.Name),
+			Event: model.WebhookEventCertDeployed,
+			Level: model.AuditLevelInfo,
+			Title: "Certificate deployment result", Metadata: map[string]any{"sync_state": state, "verified": tlsVerified},
+			Message: fmt.Sprintf("Deployment %q for %s on host %q: %s", dep.Name, cert.Domain, host.Name, state),
 			Certificate: &model.WebhookCertRef{
 				ID:     cert.ID,
 				Domain: cert.Domain,
@@ -379,7 +478,11 @@ func (e *Engine) executeReload(
 		return &code, res.Stdout, res.Stderr, nil
 
 	case model.ReloadModeCaddyAdminAPI:
-		return e.executeCaddyAdminAPIReload(ctx, dep, host)
+		req, _, err := e.prepareAdminReload(ctx, dep, host)
+		if err != nil {
+			return nil, "", "", err
+		}
+		return e.sendAdminReload(req)
 
 	case model.ReloadModeWebhook:
 		return e.executeWebhookReload(ctx, cert, dep, host, fullchainPath, privkeyPath)
@@ -389,39 +492,49 @@ func (e *Engine) executeReload(
 	}
 }
 
-func (e *Engine) executeCaddyAdminAPIReload(ctx context.Context, dep *model.Deployment, host *model.Host) (*int, string, string, error) {
+func (e *Engine) prepareAdminReload(ctx context.Context, dep *model.Deployment, host *model.Host) (*http.Request, []byte, error) {
 	rawURL := strings.TrimSpace(dep.ReloadWebhookURL)
 	if rawURL == "" {
 		rawURL = "http://127.0.0.1:2019/load"
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, "", "", fmt.Errorf("invalid caddy admin api URL %q", rawURL)
+		return nil, nil, errors.New("Caddy Admin API 地址无效")
 	}
 	if parsed.Path == "" || parsed.Path == "/" {
 		parsed.Path = "/load"
 	}
 
-	contentType := "application/json"
-	var body []byte
-
-	if strings.HasSuffix(parsed.Path, "/load") && host.CaddyHostCaddyfile != "" {
-		if cfBytes, readErr := e.transport.ReadFile(ctx, host, host.CaddyHostCaddyfile); readErr == nil && len(cfBytes) > 0 {
-			contentType = "text/caddyfile"
-			body = cfBytes
-		} else {
-			body = []byte("{}")
-		}
-	} else {
-		body = []byte("{}")
+	if !strings.HasSuffix(parsed.Path, "/load") || strings.TrimSpace(host.CaddyHostCaddyfile) == "" {
+		return nil, nil, errors.New("Caddy /load requires a configured Caddyfile")
 	}
-
+	body, err := e.transport.ReadFile(ctx, host, host.CaddyHostCaddyfile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read Caddyfile: %w", err)
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, nil, errors.New("refusing to load an empty Caddyfile")
+	}
+	contentType := "text/caddyfile"
+	if strings.HasSuffix(strings.ToLower(host.CaddyHostCaddyfile), ".json") || json.Valid(trimmed) {
+		var cfg map[string]any
+		if json.Unmarshal(trimmed, &cfg) != nil || len(cfg) == 0 {
+			return nil, nil, errors.New("refusing to load empty or invalid Caddy JSON")
+		}
+		contentType = "application/json"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), bytes.NewReader(body))
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Cache-Control", "must-revalidate")
 
+	return req, body, nil
+}
+
+func (e *Engine) sendAdminReload(req *http.Request) (*int, string, string, error) {
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		code := 1
@@ -446,7 +559,7 @@ func (e *Engine) executeWebhookReload(ctx context.Context, cert *model.Certifica
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, "", "", fmt.Errorf("invalid reload_webhook_url %q", rawURL)
+		return nil, "", "", errors.New("重载 Webhook 地址无效")
 	}
 
 	payload, _ := json.Marshal(map[string]any{
@@ -499,41 +612,16 @@ func (e *Engine) redact(s string) string {
 	return e.redactor.Redact(s)
 }
 
-func loadCertificateFiles(cert *model.Certificate) (fullchain, privkey, issuer []byte, fingerprint string, err error) {
-	if strings.TrimSpace(cert.CertDir) == "" {
+func (e *Engine) loadCertificateFiles(cert *model.Certificate) (fullchain, privkey, issuer []byte, fingerprint string, err error) {
+	if cert.CertDir == "" || cert.FingerprintSHA256 == "" {
 		return nil, nil, nil, "", ErrCertificateNotIssued
 	}
-	fullchainPath := filepath.Join(cert.CertDir, "fullchain.pem")
-	privkeyPath := filepath.Join(cert.CertDir, "privkey.pem")
-	issuerPath := filepath.Join(cert.CertDir, "issuer.pem")
-
-	fullchain, err = os.ReadFile(fullchainPath)
+	cfg := &config.Config{DataDir: filepath.Dir(e.db.DBPath())}
+	fullchain, privkey, issuer, err = artifacts.Read(artifacts.Dir(cfg, cert), cert.FingerprintSHA256)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, nil, "", fmt.Errorf("%w: missing %s", ErrCertificateNotIssued, fullchainPath)
-		}
-		return nil, nil, nil, "", fmt.Errorf("read fullchain.pem: %w", err)
+		return nil, nil, nil, "", fmt.Errorf("%w: %v", ErrCertificateNotIssued, err)
 	}
-	privkey, err = os.ReadFile(privkeyPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, nil, "", fmt.Errorf("%w: missing %s", ErrCertificateNotIssued, privkeyPath)
-		}
-		return nil, nil, nil, "", fmt.Errorf("read privkey.pem: %w", err)
-	}
-	if b, readErr := os.ReadFile(issuerPath); readErr == nil {
-		issuer = b
-	}
-
-	fingerprint = strings.ToLower(strings.TrimSpace(cert.FingerprintSHA256))
-	if fingerprint == "" {
-		fp, fpErr := model.ParseLeafFingerprintSHA256(fullchain)
-		if fpErr != nil {
-			return nil, nil, nil, "", fmt.Errorf("compute leaf fingerprint: %w", fpErr)
-		}
-		fingerprint = strings.ToLower(fp)
-	}
-	return fullchain, privkey, issuer, fingerprint, nil
+	return fullchain, privkey, issuer, cert.FingerprintSHA256, nil
 }
 
 func resolveDeploymentPaths(cert *model.Certificate, dep *model.Deployment, host *model.Host) (fullchain, privkey, issuer string) {
@@ -577,7 +665,10 @@ func CertSubdirName(cert *model.Certificate) string {
 	if s == "" {
 		return fmt.Sprintf("cert_%d", cert.ID)
 	}
-	return s
+	if len(s) > 210 {
+		s = s[:210]
+	}
+	return fmt.Sprintf("%s-%d", s, cert.ID)
 }
 
 func parseFileMode(raw string, def uint32) uint32 {

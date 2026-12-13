@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -94,10 +95,8 @@ func (b *CertJobBrokerImpl) Subscribe(ctx context.Context, jobID int64) (<-chan 
 	}
 
 	if ctx != nil {
-		go func() {
-			<-ctx.Done()
-			unsub()
-		}()
+		stop := context.AfterFunc(ctx, unsub)
+		return ch, func() { stop(); unsub() }
 	}
 
 	return ch, unsub
@@ -133,7 +132,8 @@ func (h *SSEHandler) StreamCertJob(w http.ResponseWriter, r *http.Request) {
 		defer unsub()
 	}
 
-	job, err := h.db.GetCertJob(r.Context(), jobID)
+	requested, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	job, offset, err := h.db.CertJobWindow(r.Context(), jobID, requested, false)
 	if err != nil {
 		MapDBError(w, err)
 		return
@@ -166,21 +166,21 @@ func (h *SSEHandler) StreamCertJob(w http.ResponseWriter, r *http.Request) {
 	})
 
 	// Replay historical log lines from DB.
-	replayedLogs := make(map[string]int)
 	if job.Logs != "" {
-		lines := strings.Split(strings.TrimRight(job.Logs, "\n"), "\n")
+		lines := strings.SplitAfter(job.Logs, "\n")
 		for _, line := range lines {
 			if line == "" {
 				continue
 			}
-			replayedLogs[line]++
+			offset += len(line)
+			line = strings.TrimSuffix(line, "\n")
 			_ = writeSSEEvent(w, model.CertJobSSEEvent{
 				Type:         "log",
 				JobID:        job.ID,
 				Status:       job.Status,
 				CurrentStage: job.CurrentStage,
-				LogLine:      line,
-				Timestamp:    now,
+				LogLine:      line, Offset: offset,
+				Timestamp: now,
 			})
 		}
 	}
@@ -219,12 +219,15 @@ func (h *SSEHandler) StreamCertJob(w http.ResponseWriter, r *http.Request) {
 		case <-heartbeat.C:
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
 			flush()
-		case evt := <-ch:
-			if evt.Type == "log" && evt.LogLine != "" {
-				if cnt := replayedLogs[evt.LogLine]; cnt > 0 {
-					replayedLogs[evt.LogLine] = cnt - 1
+		case evt, ok := <-ch:
+			if !ok || evt.Type == "disconnect" {
+				return
+			}
+			if evt.Type == "log" && evt.Offset > 0 {
+				if evt.Offset <= offset {
 					continue
 				}
+				offset = evt.Offset
 			}
 			_ = writeSSEEvent(w, evt)
 			flush()
@@ -257,4 +260,26 @@ func parseJobStages(raw string) []model.CertJobStage {
 		return make([]model.CertJobStage, 0)
 	}
 	return stages
+}
+
+func (b *CertJobBrokerImpl) Disconnect() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, subs := range b.subs {
+		for _, ch := range subs {
+			select {
+			case ch <- model.CertJobSSEEvent{Type: "disconnect"}:
+			default:
+				select {
+				case <-ch:
+				default:
+				}
+				select {
+				case ch <- model.CertJobSSEEvent{Type: "disconnect"}:
+				default:
+				}
+			}
+		}
+	}
+	clear(b.subs)
 }

@@ -45,7 +45,7 @@ export function testDNSAdhoc(req: TestDNSAdhocRequest) {
   })
 }
 
-export function matchDNSZones(id: number, domain: string) {
+export function matchDNSZones(id: number, domain: string, signal?: AbortSignal) {
   const qs = new URLSearchParams({ domain }).toString()
-  return apiRequest<DNSZonesResponse>(`/dns-credentials/${id}/zones?${qs}`)
+  return apiRequest<DNSZonesResponse>(`/dns-credentials/${id}/zones?${qs}`, { signal })
 }

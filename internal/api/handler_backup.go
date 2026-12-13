@@ -46,7 +46,22 @@ func (h *BackupHandler) Export(w http.ResponseWriter, r *http.Request) {
 		_ = os.Remove(tmpPath)
 	}()
 
-	if err := h.svc.ExportBackup(r.Context(), tmpFile); err != nil {
+	var opts struct {
+		Password string `json:"password"`
+	}
+	if r.ContentLength != 0 && strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		if err := BindJSON(r, &opts); err != nil {
+			Fail(w, 400, CodeBadRequest, "导出参数格式无效", nil)
+			return
+		}
+	}
+	if err := h.svc.Export(r.Context(), tmpFile, opts.Password, ClientIPFromContext(r.Context())); err != nil {
+		var ve *backup.ValidationError
+		if errors.As(err, &ve) {
+			Fail(w, 400, CodeBadRequest, ve.Error(), nil)
+			return
+		}
 		Fail(w, http.StatusInternalServerError, CodeInternalError, "Backup export failed: "+err.Error(), nil)
 		return
 	}
@@ -61,7 +76,12 @@ func (h *BackupHandler) Export(w http.ResponseWriter, r *http.Request) {
 	}
 
 	filename := fmt.Sprintf("ssl-center-backup-%s.tar.gz", time.Now().UTC().Format("20060102T150405Z"))
+	w.Header().Set("Cache-Control", "no-store, private")
 	w.Header().Set("Content-Type", "application/gzip")
+	if opts.Password != "" {
+		filename += ".age"
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	w.Header().Set("Content-Length", strconv.FormatInt(stat.Size(), 10))
 	w.WriteHeader(http.StatusOK)
@@ -79,6 +99,7 @@ func (h *BackupHandler) Restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var password string
 	var fileReader io.ReadCloser
 	for {
 		part, partErr := mr.NextPart()
@@ -88,6 +109,14 @@ func (h *BackupHandler) Restore(w http.ResponseWriter, r *http.Request) {
 		if partErr != nil {
 			Fail(w, http.StatusBadRequest, CodeBadRequest, "Failed to read multipart upload: "+partErr.Error(), nil)
 			return
+		}
+		if part.FormName() == "password" {
+			data, err := io.ReadAll(io.LimitReader(part, 1025))
+			if err != nil || len(data) > 1024 {
+				Fail(w, 400, CodeBadRequest, "备份口令格式错误", nil)
+				return
+			}
+			password = string(data)
 		}
 		if part.FormName() == "file" {
 			fileReader = part
@@ -102,7 +131,7 @@ func (h *BackupHandler) Restore(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = fileReader.Close() }()
 
-	res, err := h.svc.RestoreBackup(r.Context(), fileReader, backup.DefaultMaxBackupBytes, ClientIPFromContext(r.Context()))
+	res, err := h.svc.Restore(r.Context(), fileReader, password, ClientIPFromContext(r.Context()))
 	if err != nil {
 		var ve *backup.ValidationError
 		switch {

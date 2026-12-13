@@ -14,12 +14,12 @@ const deploySelectCols = `
 	reload_mode, reload_command, reload_webhook_url,
 	tls_verify_enabled, tls_verify_host, tls_verify_port, tls_verify_sni,
 	last_status, last_deployed_at, last_cert_fingerprint, last_error,
-	created_at, updated_at
+	created_at, updated_at,sync_state,recovery_pending
 `
 
 func (d *DB) CreateDeployment(ctx context.Context, dep *model.Deployment) (int64, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
 	sqlDB, err := d.conn()
 	if err != nil {
@@ -47,6 +47,13 @@ func (d *DB) CreateDeployment(ctx context.Context, dep *model.Deployment) (int64
 		dep.LastStatus = model.JobStatusPending
 	}
 
+	if err := checkPaths(ctx, sqlDB, dep); err != nil {
+		return 0, err
+	}
+	protected, err := d.seal(dep.ReloadWebhookURL, "deployments:reload_webhook_url")
+	if err != nil {
+		return 0, err
+	}
 	res, err := sqlDB.ExecContext(ctx, `
 		INSERT INTO deployments (
 			certificate_id, host_id, name, template, enabled,
@@ -57,7 +64,7 @@ func (d *DB) CreateDeployment(ctx context.Context, dep *model.Deployment) (int64
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, dep.CertificateID, dep.HostID, dep.Name, dep.Template, boolToInt(dep.Enabled),
 		dep.FullchainPath, dep.PrivkeyPath, dep.IssuerPath, dep.CertFileMode, dep.KeyFileMode,
-		dep.ReloadMode, dep.ReloadCommand, dep.ReloadWebhookURL,
+		dep.ReloadMode, dep.ReloadCommand, protected,
 		boolToInt(dep.TLSVerifyEnabled), dep.TLSVerifyHost, dep.TLSVerifyPort, dep.TLSVerifySNI,
 		dep.LastStatus, nowStr, nowStr)
 	if err != nil {
@@ -82,7 +89,7 @@ func (d *DB) GetDeployment(ctx context.Context, id int64) (*model.Deployment, er
 		return nil, err
 	}
 	row := sqlDB.QueryRowContext(ctx, `SELECT `+deploySelectCols+` FROM deployments WHERE id = ?`, id)
-	return scanDeployment(row)
+	return d.scanDeployment(row)
 }
 
 func (d *DB) ListDeploymentsByCertificate(ctx context.Context, certID int64) ([]model.Deployment, error) {
@@ -113,7 +120,7 @@ func (d *DB) queryDeployments(ctx context.Context, query string, args ...any) ([
 
 	out := make([]model.Deployment, 0)
 	for rows.Next() {
-		dep, err := scanDeployment(rows)
+		dep, err := d.scanDeployment(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -123,14 +130,29 @@ func (d *DB) queryDeployments(ctx context.Context, query string, args ...any) ([
 }
 
 func (d *DB) UpdateDeployment(ctx context.Context, dep *model.Deployment) error {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
 	sqlDB, err := d.conn()
 	if err != nil {
 		return err
 	}
 	now := time.Now().UTC()
+	if err := checkPaths(ctx, sqlDB, dep); err != nil {
+		return err
+	}
+	old, err := d.scanDeployment(sqlDB.QueryRowContext(ctx, "SELECT "+deploySelectCols+" FROM deployments WHERE id=?", dep.ID))
+	if err != nil {
+		return err
+	}
+	if old.RecoveryPending {
+		return ErrPendingRecovery
+	}
+	urlChanged := old.ReloadWebhookURL != dep.ReloadWebhookURL
+	protected, err := d.seal(dep.ReloadWebhookURL, "deployments:reload_webhook_url")
+	if err != nil {
+		return err
+	}
 	res, err := sqlDB.ExecContext(ctx, `
 		UPDATE deployments SET
 			name = ?, template = ?, enabled = ?,
@@ -138,14 +160,14 @@ func (d *DB) UpdateDeployment(ctx context.Context, dep *model.Deployment) error 
 			cert_file_mode = ?, key_file_mode = ?,
 			reload_mode = ?, reload_command = ?, reload_webhook_url = ?,
 			tls_verify_enabled = ?, tls_verify_host = ?, tls_verify_port = ?, tls_verify_sni = ?,
-			updated_at = ?
+			last_status=CASE WHEN ? THEN 'pending' ELSE last_status END, sync_state=CASE WHEN ? THEN 'pending' ELSE sync_state END,updated_at = ?
 		WHERE id = ?
 	`, dep.Name, dep.Template, boolToInt(dep.Enabled),
 		dep.FullchainPath, dep.PrivkeyPath, dep.IssuerPath,
 		dep.CertFileMode, dep.KeyFileMode,
-		dep.ReloadMode, dep.ReloadCommand, dep.ReloadWebhookURL,
+		dep.ReloadMode, dep.ReloadCommand, protected,
 		boolToInt(dep.TLSVerifyEnabled), dep.TLSVerifyHost, dep.TLSVerifyPort, dep.TLSVerifySNI,
-		formatDBTime(now), dep.ID)
+		urlChanged, urlChanged, formatDBTime(now), dep.ID)
 	if err != nil {
 		return mapSQLiteErr(err)
 	}
@@ -157,7 +179,7 @@ func (d *DB) UpdateDeployment(ctx context.Context, dep *model.Deployment) error 
 	return nil
 }
 
-func (d *DB) UpdateDeploymentStatus(ctx context.Context, id int64, status, fp, errMsg string, deployedAt *time.Time) error {
+func (d *DB) UpdateDeploymentStatus(ctx context.Context, id int64, status, fp, errMsg string, deployedAt *time.Time, states ...string) error {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
@@ -165,13 +187,17 @@ func (d *DB) UpdateDeploymentStatus(ctx context.Context, id int64, status, fp, e
 	if err != nil {
 		return err
 	}
+	state := status
+	if len(states) > 0 {
+		state = states[0]
+	}
 	nowStr := formatDBTime(time.Now().UTC())
 	res, err := sqlDB.ExecContext(ctx, `
 		UPDATE deployments SET
-			last_status = ?, last_cert_fingerprint = ?, last_error = ?,
+			sync_state=?,last_status = ?, last_cert_fingerprint = ?, last_error = ?,
 			last_deployed_at = COALESCE(?, last_deployed_at), updated_at = ?
 		WHERE id = ?
-	`, status, fp, errMsg, formatNullDBTime(deployedAt), nowStr, id)
+	`, state, status, fp, errMsg, formatNullDBTime(deployedAt), nowStr, id)
 	if err != nil {
 		return mapSQLiteErr(err)
 	}
@@ -190,7 +216,7 @@ func (d *DB) DeleteDeployment(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	res, err := sqlDB.ExecContext(ctx, `DELETE FROM deployments WHERE id = ?`, id)
+	res, err := sqlDB.ExecContext(ctx, `DELETE FROM deployments WHERE id = ? AND recovery_pending=0`, id)
 	if err != nil {
 		return mapSQLiteDeleteErr(err)
 	}
@@ -230,12 +256,12 @@ func (d *DB) CreateDeployLog(ctx context.Context, l *model.DeployLog) (int64, er
 		INSERT INTO deploy_logs (
 			deployment_id, certificate_id, host_id, cert_job_id,
 			trigger_type, status, exit_code, stdout, stderr,
-			tls_verified, tls_observed_fp, error_message, started_at, finished_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			tls_verified, tls_observed_fp, error_message, started_at, finished_at, expected_fingerprint
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, l.DeploymentID, l.CertificateID, l.HostID, certJobIDArg,
 		l.TriggerType, l.Status, exitCodeArg, l.Stdout, l.Stderr,
 		boolToInt(l.TLSVerified), l.TLSObservedFP, l.ErrorMessage,
-		formatDBTime(l.StartedAt), formatNullDBTime(l.FinishedAt))
+		formatDBTime(l.StartedAt), formatNullDBTime(l.FinishedAt), l.ExpectedFingerprint)
 	if err != nil {
 		return 0, mapSQLiteErr(err)
 	}
@@ -287,13 +313,13 @@ func (d *DB) GetDeployLog(ctx context.Context, id int64) (*model.DeployLog, erro
 	row := sqlDB.QueryRowContext(ctx, `
 		SELECT id, deployment_id, certificate_id, host_id, cert_job_id,
 		       trigger_type, status, exit_code, stdout, stderr,
-		       tls_verified, tls_observed_fp, error_message, started_at, finished_at
+		       tls_verified, tls_observed_fp, error_message, started_at, finished_at, expected_fingerprint
 		FROM deploy_logs WHERE id = ?
 	`, id)
 	return scanDeployLog(row)
 }
 
-func (d *DB) ListDeployLogsByDeployment(ctx context.Context, deploymentID int64, limit int) ([]model.DeployLog, error) {
+func (d *DB) ListDeployLogsByDeployment(ctx context.Context, deploymentID int64, limit int, options ...int64) ([]model.DeployLog, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
@@ -304,13 +330,13 @@ func (d *DB) ListDeployLogsByDeployment(ctx context.Context, deploymentID int64,
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := sqlDB.QueryContext(ctx, `
-		SELECT id, deployment_id, certificate_id, host_id, cert_job_id,
-		       trigger_type, status, exit_code, stdout, stderr,
-		       tls_verified, tls_observed_fp, error_message, started_at, finished_at
-		FROM deploy_logs WHERE deployment_id = ?
-		ORDER BY started_at DESC, id DESC LIMIT ?
-	`, deploymentID, limit)
+	cols := "id,deployment_id,certificate_id,host_id,cert_job_id,trigger_type,status,exit_code,stdout,stderr,tls_verified,tls_observed_fp,error_message,started_at,finished_at,expected_fingerprint"
+	before := int64(0)
+	if len(options) > 0 {
+		cols = "id,deployment_id,certificate_id,host_id,cert_job_id,trigger_type,status,exit_code,'','',tls_verified,tls_observed_fp,substr(error_message,1,240),started_at,finished_at,expected_fingerprint"
+		before = options[0]
+	}
+	rows, err := sqlDB.QueryContext(ctx, "SELECT "+cols+" FROM deploy_logs WHERE deployment_id=? AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?", deploymentID, before, before, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -326,20 +352,20 @@ func (d *DB) ListDeployLogsByDeployment(ctx context.Context, deploymentID int64,
 	}
 	return out, rows.Err()
 }
-
-func scanDeployment(r rowScanner) (*model.Deployment, error) {
+func (d *DB) scanDeployment(r rowScanner, extra ...any) (*model.Deployment, error) {
 	var dep model.Deployment
 	var enabled, tlsVerify int
 	var lastDeployed sql.NullString
 	var createdAt, updatedAt string
-	err := r.Scan(
+	dest := []any{
 		&dep.ID, &dep.CertificateID, &dep.HostID, &dep.Name, &dep.Template, &enabled,
 		&dep.FullchainPath, &dep.PrivkeyPath, &dep.IssuerPath, &dep.CertFileMode, &dep.KeyFileMode,
 		&dep.ReloadMode, &dep.ReloadCommand, &dep.ReloadWebhookURL,
 		&tlsVerify, &dep.TLSVerifyHost, &dep.TLSVerifyPort, &dep.TLSVerifySNI,
 		&dep.LastStatus, &lastDeployed, &dep.LastCertFingerprint, &dep.LastError,
-		&createdAt, &updatedAt,
-	)
+		&createdAt, &updatedAt, &dep.SyncState, &dep.RecoveryPending,
+	}
+	err := r.Scan(append(dest, extra...)...)
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
@@ -348,6 +374,10 @@ func scanDeployment(r rowScanner) (*model.Deployment, error) {
 	dep.LastDeployedAt = scanNullTime(lastDeployed)
 	dep.CreatedAt = parseDBTime(createdAt)
 	dep.UpdatedAt = parseDBTime(updatedAt)
+	dep.ReloadWebhookURL, err = d.unseal(dep.ReloadWebhookURL, "deployments:reload_webhook_url")
+	if err != nil {
+		return nil, err
+	}
 	return &dep, nil
 }
 
@@ -360,7 +390,7 @@ func scanDeployLog(r rowScanner) (*model.DeployLog, error) {
 	err := r.Scan(
 		&l.ID, &l.DeploymentID, &l.CertificateID, &l.HostID, &certJobID,
 		&l.TriggerType, &l.Status, &exitCode, &l.Stdout, &l.Stderr,
-		&tlsVerified, &l.TLSObservedFP, &l.ErrorMessage, &startedAt, &finishedAt,
+		&tlsVerified, &l.TLSObservedFP, &l.ErrorMessage, &startedAt, &finishedAt, &l.ExpectedFingerprint,
 	)
 	if err != nil {
 		return nil, mapSQLiteErr(err)

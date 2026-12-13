@@ -16,6 +16,7 @@ import (
 
 	"ssl-center/internal/acme"
 	"ssl-center/internal/api"
+	"ssl-center/internal/artifacts"
 	"ssl-center/internal/auth"
 	"ssl-center/internal/backup"
 	"ssl-center/internal/caddy"
@@ -104,16 +105,18 @@ func runDailyLogPruner(ctx context.Context, pruner *logPruner, interval time.Dur
 }
 
 type appRuntime struct {
-	cfg        *config.Config
-	db         *db.DB
-	cipher     *crypto.Cipher
-	redactor   *crypto.SecretRedactor
-	redactOut  *crypto.RedactingWriter
-	logger     *slog.Logger
-	issuer     *acme.Issuer
-	scheduler  *acme.Scheduler
-	pruner     *logPruner
-	router     http.Handler
+	cfg       *config.Config
+	db        *db.DB
+	cipher    *crypto.Cipher
+	redactor  *crypto.SecretRedactor
+	redactOut *crypto.RedactingWriter
+	logger    *slog.Logger
+	issuer    *acme.Issuer
+	notifier  *notify.WebhookNotifier
+	maint     model.MaintenanceCoordinator
+	scheduler *acme.Scheduler
+	pruner    *logPruner
+	router    http.Handler
 }
 
 func initApp(ctx context.Context, cfg *config.Config) (*appRuntime, error) {
@@ -121,6 +124,9 @@ func initApp(ctx context.Context, cfg *config.Config) (*appRuntime, error) {
 		return nil, fmt.Errorf("ensure data dirs: %w", err)
 	}
 
+	if err := backup.RecoverRestore(cfg); err != nil {
+		return nil, fmt.Errorf("roll back interrupted restore: %w", err)
+	}
 	out := logOutput
 	if out == nil {
 		out = os.Stdout
@@ -131,6 +137,26 @@ func initApp(ctx context.Context, cfg *config.Config) (*appRuntime, error) {
 		Level: parseSlogLevel(cfg.LogLevel),
 	}))
 
+	existing, statErr := os.Stat(cfg.DBPath())
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("check database: %w", statErr)
+	}
+	if statErr == nil {
+		if _, keyErr := os.Stat(cfg.MasterKeyPath()); keyErr != nil {
+			return nil, fmt.Errorf("existing database requires the original master.key, restore the matching key or complete backup: %w", keyErr)
+		}
+	}
+	// A partial volume mount must not turn existing certificates into
+	// "orphans" in a new empty database.
+	if existing == nil || existing.Size() == 0 {
+		files, err := os.ReadDir(cfg.CertsDir())
+		if err != nil {
+			return nil, fmt.Errorf("check certificate directory: %w", err)
+		}
+		if len(files) > 0 {
+			return nil, errors.New("missing or empty app.db with existing certificate files, check the data mount or restore a complete backup")
+		}
+	}
 	masterKey, keyCreated, err := crypto.LoadOrCreateMasterKey(cfg.MasterKeyPath())
 	if err != nil {
 		return nil, fmt.Errorf("load/create master key: %w", err)
@@ -149,22 +175,39 @@ func initApp(ctx context.Context, cfg *config.Config) (*appRuntime, error) {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 
+	database.AttachCipher(cipher)
+	// Verify prior credentials before sealing any legacy URL or snapshot.
+	secrets, err := backup.CollectAllSecrets(ctx, database, cipher)
+	if err != nil {
+		_ = database.Close()
+		return nil, fmt.Errorf("verify master.key against credentials: %w", err)
+	}
+	redactor.ReplaceAll(secrets)
+
+	if err := database.ProtectExisting(ctx); err != nil {
+		_ = database.Close()
+		return nil, err
+	}
+	if err := database.RecoverInterrupted(ctx); err != nil {
+		_ = database.Close()
+		return nil, err
+	}
+	if err := artifacts.Rebase(ctx, database, cfg, cfg, false); err != nil {
+		_ = database.Close()
+		return nil, err
+	}
+	if err := artifacts.CollectOrphans(ctx, database, cfg); err != nil {
+		logger.Warn("certificate cleanup deferred", "error", err)
+	}
 	authSvc := auth.NewService(database, cfg, nil)
 	if _, err := authSvc.BootstrapAdmin(ctx); err != nil {
 		_ = database.Close()
 		return nil, fmt.Errorf("bootstrap admin: %w", err)
 	}
 
-	secrets, err := backup.CollectAllSecrets(ctx, database, cipher)
-	if err != nil {
-		_ = database.Close()
-		return nil, fmt.Errorf("collect secrets for redactor: %w", err)
-	}
-	redactor.ReplaceAll(secrets)
-
 	maint := api.NewMaintenanceCoordinator()
 	broker := api.NewCertJobBroker()
-	notifier := notify.NewWebhookNotifier(database, cipher, redactor)
+	notifier := notify.NewWebhookNotifier(database, cipher, redactor, notify.WithDurableDelivery())
 	transport := deploy.NewTransport(database, cipher, redactor, logger)
 	deployEngine := deploy.NewEngine(database, transport, notifier, redactor, logger)
 	caSvc := acme.NewCAService(database, cipher, redactor)
@@ -172,6 +215,7 @@ func initApp(ctx context.Context, cfg *config.Config) (*appRuntime, error) {
 	issuer := acme.NewIssuer(database, cfg, caSvc, dnsSvc, redactor, broker, deployEngine, notifier)
 	scheduler := acme.NewScheduler(database, cfg, issuer, notifier, maint)
 	caddyMgr := caddy.NewManager(database, transport, notifier, redactor)
+	maint.RegisterSchedulerHook(nil, dnsSvc.ClearZoneCache)
 	backupSvc := backup.NewService(cfg, database, cipher, redactor, maint, scheduler)
 	pruner := newLogPruner(database, maint, logger)
 
@@ -204,9 +248,9 @@ func initApp(ctx context.Context, cfg *config.Config) (*appRuntime, error) {
 		redactOut: redactOut,
 		logger:    logger,
 		issuer:    issuer,
-		scheduler: scheduler,
-		pruner:    pruner,
-		router:    router,
+		scheduler: scheduler, notifier: notifier, maint: maint,
+		pruner: pruner,
+		router: router,
 	}, nil
 }
 
@@ -251,6 +295,7 @@ func run(ctx context.Context, cfg *config.Config) error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	bgWg.Go(func() { app.notifier.Run(bgCtx, app.maint) })
 	bgWg.Add(1)
 	go func() {
 		defer bgWg.Done()
@@ -277,7 +322,9 @@ func run(ctx context.Context, cfg *config.Config) error {
 	var serveErr error
 	select {
 	case <-ctx.Done():
+		shutdownStart := time.Now()
 		app.logger.Info("shutdown signal received")
+		app.issuer.Stop()
 		// Cancel bgCtx immediately so active SSE handlers (r.Context().Done())
 		// exit without stalling srv.Shutdown until shutdownGracePeriod expires.
 		cancelBg()
@@ -289,13 +336,17 @@ func run(ctx context.Context, cfg *config.Config) error {
 			}
 		}
 		cancelShutdown()
+		app.logger.Info("http shutdown completed", "elapsed", time.Since(shutdownStart))
 		serveErr = <-serveErrCh
 	case serveErr = <-serveErrCh:
 		cancelBg()
 	}
 
+	drainStart := time.Now()
 	bgWg.Wait()
+	app.issuer.Stop()
 	app.issuer.Wait()
+	app.logger.Info("workers drained", "elapsed", time.Since(drainStart))
 
 	if err := app.db.Close(); err != nil {
 		app.logger.Warn("database close error", "error", err)

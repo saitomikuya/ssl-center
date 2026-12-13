@@ -115,9 +115,9 @@ func (d *DB) GetDashboardCounts(ctx context.Context) (model.CertHealthStats, mod
 	err = sqlDB.QueryRowContext(ctx, `
 		SELECT
 			COUNT(*),
-			COALESCE(SUM(CASE WHEN last_check_ok = 1 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN last_check_ok = 1 AND julianday(last_check_at)>=julianday('now','-24 hours') THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN last_check_ok = 0 THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN caddy_status = 'running' THEN 1 ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN caddy_status = 'running' AND julianday(last_check_at)>=julianday('now','-24 hours') THEN 1 ELSE 0 END), 0)
 		FROM hosts
 	`).Scan(&hs.Total, &hs.Reachable, &hs.Unreachable, &hs.CaddyRunning)
 	if err != nil {
@@ -127,14 +127,15 @@ func (d *DB) GetDashboardCounts(ctx context.Context) (model.CertHealthStats, mod
 	err = sqlDB.QueryRowContext(ctx, `
 		SELECT
 			COUNT(*),
-			COALESCE(SUM(CASE WHEN last_status = 'success' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN last_status = 'failed' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN last_status IN ('pending', 'running') THEN 1 ELSE 0 END), 0)
-		FROM deployments
+			COALESCE(SUM(CASE WHEN `+verifiedSQL+` THEN 1 ELSE 0 END),0),
+			COALESCE(SUM(d.last_status='failed'),0),
+			0
+		FROM deployments d JOIN certificates c ON c.id=d.certificate_id WHERE d.enabled=1
 	`).Scan(&ds.Total, &ds.Success, &ds.Failed, &ds.Pending)
 	if err != nil {
 		return cs, hs, ds, err
 	}
 
+	ds.Pending = ds.Total - ds.Success - ds.Failed
 	return cs, hs, ds, nil
 }

@@ -624,3 +624,41 @@ func verifyTarGzContains(t *testing.T, data []byte, required ...string) {
 		}
 	}
 }
+
+func TestRestrictForwardedHeaders(t *testing.T) {
+	t.Setenv("TRUST_PROXY", "true")
+	t.Setenv("TRUSTED_PROXY_CIDRS", "192.0.2.9/32, 2001:db8:1::/64")
+	t.Setenv("COOKIE_SECURE", "auto")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		address, expected string
+		secure            bool
+	}{
+		{"192.0.2.9:443", "203.0.113.5", true},
+		{"[::ffff:192.0.2.9]:8080", "203.0.113.5", true},
+		{"192.0.2.100:8080", "192.0.2.100", false},
+		{"[2001:db8:1::12]:443", "203.0.113.5", true},
+		{"[2001:db8:2::12]:443", "2001:db8:2::12", false},
+	} {
+		req := httptest.NewRequest("GET", "http://panel.test/", nil)
+		req.RemoteAddr = c.address
+		req.Header.Set("X-Forwarded-For", "203.0.113.5")
+		req.Header.Set("X-Real-IP", "203.0.113.6")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		restrictProxyHeaders(cfg)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			if got := auth.ExtractClientIP(r, cfg.TrustProxy); got != c.expected {
+				t.Errorf("peer %s got %s want %s", c.address, got, c.expected)
+			}
+			if got := auth.ResolveCookieSecure(cfg.CookieSecure, r); got != c.secure {
+				t.Errorf("peer %s secure %t", c.address, got)
+			}
+		})).ServeHTTP(httptest.NewRecorder(), req)
+	}
+	t.Setenv("TRUSTED_PROXY_CIDRS", "invalid")
+	if _, err := config.Load(); err == nil {
+		t.Error("invalid allowlist silently ignored")
+	}
+}

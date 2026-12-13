@@ -99,9 +99,7 @@ func (s *Scheduler) Pause() {
 		cancel()
 	}
 	s.inflightWg.Wait()
-	if s.issuer != nil {
-		s.issuer.Wait()
-	}
+
 }
 
 // Resume re-enables scheduled inspections/retries after maintenance completes.
@@ -136,7 +134,19 @@ func (s *Scheduler) Run(ctx context.Context) {
 	defer retryTicker.Stop()
 
 	inspectTimer := s.newNextInspectTimer(ctx)
-	defer inspectTimer.Stop()
+	defer func() { inspectTimer.Stop() }()
+	var loops sync.WaitGroup
+	defer loops.Wait()
+	var inspecting, retrying atomic.Bool
+	launch := func(busy *atomic.Bool, fn func(context.Context) error) {
+		if s.paused.Load() || !busy.CompareAndSwap(false, true) {
+			return
+		}
+		loops.Go(func() { defer busy.Store(false); _ = s.withWorkCtx(ctx, fn) })
+	}
+	if s.missedInspection(ctx) {
+		launch(&inspecting, s.InspectOnce)
+	}
 
 	for {
 		select {
@@ -162,12 +172,12 @@ func (s *Scheduler) Run(ctx context.Context) {
 			}
 		case <-inspectTimer.C:
 			if !s.paused.Load() {
-				_ = s.withWorkCtx(ctx, s.InspectOnce)
+				launch(&inspecting, s.InspectOnce)
 			}
 			inspectTimer = s.newNextInspectTimer(ctx)
 		case <-retryTicker.C:
 			if !s.paused.Load() {
-				_ = s.withWorkCtx(ctx, s.ProcessRetriesOnce)
+				launch(&retrying, s.ProcessRetriesOnce)
 			}
 		}
 	}
@@ -176,6 +186,11 @@ func (s *Scheduler) Run(ctx context.Context) {
 func (s *Scheduler) withWorkCtx(parent context.Context, fn func(context.Context) error) error {
 	workCtx, cancel := context.WithCancel(parent)
 	s.mu.Lock()
+	if s.paused.Load() || s.db.Blocked() {
+		s.mu.Unlock()
+		cancel()
+		return fmt.Errorf("maintenance in progress")
+	}
 	s.nextCancelID++
 	id := s.nextCancelID
 	if s.runCancels == nil {
@@ -276,11 +291,15 @@ func (s *Scheduler) InspectOnce(ctx context.Context) error {
 	now := s.clock.Now()
 	warnThreshold := time.Duration(warnDays) * 24 * time.Hour
 
+	var ids []int64
 	for i := range certs {
 		if ctx.Err() != nil || s.paused.Load() {
 			return ctx.Err()
 		}
 		cert := certs[i]
+		if cert.NeedsReview || cert.Status == model.CertStatusIssuing {
+			continue
+		}
 
 		// Update expiration status and emit deduplicated expiring_soon alerts.
 		if cert.NotAfter != nil {
@@ -288,7 +307,9 @@ func (s *Scheduler) InspectOnce(ctx context.Context) error {
 			if remaining <= 0 {
 				if cert.Status != model.CertStatusIssuing && cert.Status != model.CertStatusError && cert.Status != model.CertStatusExpired {
 					cert.Status = model.CertStatusExpired
-					_ = s.db.UpdateCertificate(ctx, &cert)
+					if !s.db.UpdateExpiration(ctx, &cert) {
+						continue
+					}
 				}
 			} else if remaining <= warnThreshold {
 				statusChanged := false
@@ -303,7 +324,9 @@ func (s *Scheduler) InspectOnce(ctx context.Context) error {
 					statusChanged = true
 				}
 				if statusChanged {
-					_ = s.db.UpdateCertificate(ctx, &cert)
+					if !s.db.UpdateExpiration(ctx, &cert) {
+						continue
+					}
 				}
 				if shouldNotify && s.notifier != nil {
 					daysLeft := int(remaining.Hours() / 24)
@@ -336,14 +359,7 @@ func (s *Scheduler) InspectOnce(ctx context.Context) error {
 			continue
 		}
 
-		renewDays := cert.RenewBeforeDays
-		if renewDays <= 0 {
-			renewDays = globalRenewDays
-		}
-		renewThreshold := time.Duration(renewDays) * 24 * time.Hour
-
-		needsRenew := cert.NotAfter == nil || cert.FingerprintSHA256 == "" || cert.NotAfter.Sub(now) <= renewThreshold
-		if !needsRenew {
+		if !RenewalDue(&cert, globalRenewDays, now) {
 			continue
 		}
 
@@ -352,18 +368,12 @@ func (s *Scheduler) InspectOnce(ctx context.Context) error {
 			continue
 		}
 
-		// If previous day's retry cycle was exhausted (retry_count >= len(backoffs) and next_retry_at == nil),
-		// start a fresh retry cycle for today's scheduled inspection.
-		if s.issuer != nil && cert.RetryCount >= len(s.issuer.backoffs) && cert.NextRetryAt == nil {
-			cert.RetryCount = 0
-			_ = s.db.UpdateCertificate(ctx, &cert)
-		}
-
-		if s.issuer != nil {
-			_, _ = s.issuer.IssueSync(ctx, cert.ID, model.TriggerSchedule)
-		}
+		ids = append(ids, cert.ID)
 	}
-	return nil
+	if err := s.runBatch(ctx, ids, model.TriggerSchedule); err != nil {
+		return err
+	}
+	return s.db.SetSettings(ctx, map[string]string{"last_inspection": now.UTC().Format(time.RFC3339), "last_inspection_completed": s.clock.Now().UTC().Format(time.RFC3339)})
 }
 
 // ProcessRetriesOnce checks certificates with next_retry_at <= now and runs retry issuance.
@@ -376,13 +386,79 @@ func (s *Scheduler) ProcessRetriesOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ids := make([]int64, 0, len(due))
 	for i := range due {
-		if ctx.Err() != nil || s.paused.Load() {
+		ids = append(ids, due[i].ID)
+	}
+	return s.runBatch(ctx, ids, model.TriggerRetry)
+}
+
+func RenewalDue(c *model.Certificate, globalDays int, at time.Time) bool {
+	if !c.AutoRenew || c.NeedsReview || c.Status == model.CertStatusIssuing {
+		return false
+	}
+	if c.NotAfter == nil || c.FingerprintSHA256 == "" {
+		return true
+	}
+	days := c.RenewBeforeDays
+	if days <= 0 {
+		days = globalDays
+	}
+	if days <= 0 {
+		days = 30
+	}
+	return c.NotAfter.Sub(at) <= time.Duration(days)*24*time.Hour
+}
+
+// The inspection and retry timers have independent worker groups. Recheck
+// eligibility after acquiring the certificate lock in createInitialJob.
+func (s *Scheduler) runBatch(ctx context.Context, ids []int64, trigger string) error {
+	if s.issuer == nil || len(ids) == 0 {
+		return nil
+	}
+	jobs := make(chan int64, 8)
+	var workers sync.WaitGroup
+	for range min(3, len(ids)) {
+		workers.Go(func() {
+			for id := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				_, _ = s.issuer.IssueSync(ctx, id, trigger)
+			}
+		})
+	}
+	defer workers.Wait()
+	defer close(jobs)
+	for _, id := range ids {
+		select {
+		case jobs <- id:
+		case <-ctx.Done():
 			return ctx.Err()
-		}
-		if s.issuer != nil {
-			_, _ = s.issuer.IssueSync(ctx, due[i].ID, model.TriggerRetry)
 		}
 	}
 	return nil
+}
+
+func (s *Scheduler) missedInspection(ctx context.Context) bool {
+	now := s.clock.Now()
+	settings, err := s.db.GetSettingsDTO(ctx)
+	if err != nil {
+		return false
+	}
+	var loc *time.Location
+	if s.cfg != nil {
+		loc = s.cfg.Location()
+	}
+	last, err := s.db.GetSetting(ctx, "last_inspection")
+	if err != nil {
+		// First upgrade has no evidence of a missed run. Establish a checkpoint
+		// without triggering orders immediately on an existing installation.
+		if err == db.ErrNotFound {
+			_ = s.db.SetSetting(ctx, "last_inspection", now.UTC().Format(time.RFC3339))
+		}
+		return false
+	}
+	previous, err := time.Parse(time.RFC3339, last)
+	return err == nil && !NextInspectTime(previous, settings.InspectTime, loc).After(now)
 }

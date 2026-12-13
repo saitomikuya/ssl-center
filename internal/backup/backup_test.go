@@ -26,10 +26,10 @@ import (
 )
 
 type mockMaint struct {
-	mu          sync.Mutex
-	active      bool
-	beginCount  int
-	endCount    int
+	mu         sync.Mutex
+	active     bool
+	beginCount int
+	endCount   int
 }
 
 func (m *mockMaint) Middleware() func(http.Handler) http.Handler {
@@ -463,4 +463,69 @@ func mutateTarArchive(t *testing.T, raw []byte, fn func([]tarEntry) []tarEntry) 
 	}
 	_ = gz.Close()
 	return buildCustomTarGz(t, fn(entries))
+}
+
+func TestEncryptedArchiveAndCrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	source, svc := setupBackupEnv(t)
+	if err := source.db.SetSetting(ctx, "generation", "new"); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := svc.Export(ctx, &out, "one-time archive test", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(out.Bytes(), []byte("age-encryption.org/v1")) {
+		t.Fatal("not an age archive")
+	}
+	dst, restore := setupBackupEnv(t)
+	if err := dst.db.SetSetting(ctx, "generation", "old"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		data []byte
+		pass string
+	}{{out.Bytes(), "wrong"}, {out.Bytes()[:out.Len()-1], "one-time archive test"}} {
+		if _, err := restore.Restore(ctx, bytes.NewReader(c.data), c.pass, ""); err == nil {
+			t.Fatal("unauthenticated backup accepted")
+		}
+		if got, _ := dst.db.GetSetting(ctx, "generation"); got != "old" {
+			t.Fatal("failed restore touched old database")
+		}
+	}
+	res, err := restore.Restore(ctx, bytes.NewReader(out.Bytes()), "one-time archive test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := dst.db.GetSetting(ctx, "generation"); got != "new" {
+		t.Fatal("wrong generation")
+	}
+	if err := dst.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := markRestore(dst.cfgObj, res.PreRestoreDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecoverRestore(dst.cfgObj); err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(dst.cfgObj.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if got, _ := d.GetSetting(ctx, "generation"); got != "old" {
+		t.Fatal("did not recover prior generation")
+	}
+	before, err := os.ReadFile(filepath.Join(res.PreRestoreDir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(dst.cfgObj.MasterKeyPath())
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("mixed master keys")
+	}
+	if err := RecoverRestore(dst.cfgObj); err != nil {
+		t.Fatal(err)
+	}
 }

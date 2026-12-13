@@ -19,13 +19,16 @@ import {
   Play,
   Plus,
   RefreshCw,
-  RotateCw,
   Search,
   Send,
   ShieldCheck,
   Terminal,
   Trash2,
 } from 'lucide-vue-next'
+import { coveredBy, dnsName, frequent, inspection, lifetime } from '@/utils/certificate'
+import RenewalWindow from '@/components/RenewalWindow.vue'
+import { useJobHistory } from '@/composables/useJobHistory'
+import { getSettings } from '@/api/settings'
 import { listCAAccounts } from '@/api/ca'
 import {
   createCertificate,
@@ -33,10 +36,7 @@ import {
   downloadCertificateBundle,
   exportCertificatePEM,
   getCertificate,
-  getCertJob,
-  getCertJobStreamUrl,
   issueCertificate,
-  listCertificateJobs,
   listCertificates,
   updateCertificate,
 } from '@/api/certificates'
@@ -44,7 +44,6 @@ import {
   createCertificateDeployment,
   deleteDeployment,
   listCertificateDeployments,
-  listDeploymentLogs,
   pushDeployment,
   updateDeployment,
 } from '@/api/deployments'
@@ -54,31 +53,21 @@ import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import DrawerPanel from '@/components/ui/DrawerPanel.vue'
 import ModalDialog from '@/components/ui/ModalDialog.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
+import DeploymentLogs from '@/components/DeploymentLogs.vue'
+import DeploymentState from '@/components/DeploymentState.vue'
+import { deploymentDefaults, tlsSnippet } from '@/utils/deployment'
 import { showToast } from '@/stores/toast'
-import { certSubdirName, copyToClipboard, formatDateTime, formatShortDate, truncateFingerprint } from '@/utils/format'
+import { copyToClipboard, formatDateTime, formatShortDate, truncateFingerprint } from '@/utils/format'
 import type {
   CAAccountDTO,
   CertificateDTO,
-  CertJobDTO,
-  CertJobSSEEvent,
-  CertJobStage,
   DeploymentDTO,
-  DeployLog,
   DeployTemplate,
   DNSCredentialDTO,
   HostDTO,
   KeyType,
   ReloadMode,
 } from '@/types/api'
-
-const DEFAULT_STAGES: CertJobStage[] = [
-  { stage: 'create_order', label: '创建订单', status: 'pending' },
-  { stage: 'write_dns_txt', label: '写入 DNS TXT', status: 'pending' },
-  { stage: 'wait_propagation', label: '等待传播', status: 'pending' },
-  { stage: 'ca_validate', label: 'CA 校验签发', status: 'pending' },
-  { stage: 'save_cert', label: '证书落盘', status: 'pending' },
-  { stage: 'trigger_deploy', label: '触发关联部署', status: 'pending' },
-]
 
 // ============================================================================
 // Main List State
@@ -91,30 +80,56 @@ const dnsList = ref<DNSCredentialDTO[]>([])
 const hosts = ref<HostDTO[]>([])
 const loading = ref(false)
 const searchQuery = ref('')
-const statusFilter = ref<string>('all')
+const statusFilter = ref(typeof route.query.filter === 'string' ? route.query.filter : 'all')
+const globalDays = ref(30)
+let listVersion = 0
+let mounted = true
+const listError = ref('')
 
 async function loadAll() {
+  const version = ++listVersion
   loading.value = true
+  listError.value = ''
   try {
-    const [cList, cas, dnss, hostList] = await Promise.all([
-      listCertificates(),
-      listCAAccounts(),
-      listDNSCredentials(),
-      listHosts(),
-    ])
-    certs.value = cList
-    caList.value = cas
-    dnsList.value = dnss
-    hosts.value = hostList
+    const list = await listCertificates()
+    if (version !== listVersion) return
+    certs.value = list
     if (selectedCert.value) {
-      const updated = cList.find((c) => c.id === selectedCert.value?.id)
-      if (updated) selectedCert.value = updated
+      const current = list.find(c => c.id === selectedCert.value?.id)
+      if (current) selectedCert.value = current
+      else closeDrawer()
     }
   } catch (err) {
-    showToast('error', err instanceof Error ? err.message : '加载证书列表失败')
+    if (version === listVersion) listError.value = err instanceof Error ? err.message : '加载证书列表失败'
   } finally {
-    loading.value = false
+    if (version === listVersion) loading.value = false
   }
+}
+
+function remember(cert: CertificateDTO) {
+  ++listVersion
+  loading.value = false
+  const index = certs.value.findIndex(c => c.id === cert.id)
+  if (index >= 0) certs.value[index] = cert
+  else certs.value.unshift(cert)
+  if (selectedCert.value?.id === cert.id) selectedCert.value = cert
+}
+
+const preparing = ref(false)
+async function prepare(c: CertificateDTO | null) {
+  if (preparing.value || certSaving.value) return
+  preparing.value = true
+  try {
+    const [cas, dns, settings] = await Promise.all([listCAAccounts(), listDNSCredentials(), getSettings()])
+    if (!mounted) return
+    caList.value = cas
+    dnsList.value = dns
+    globalDays.value = settings.renew_before_days
+    if (c) openEditCert(c)
+    else openCreateCert()
+  } catch (err) {
+    showToast('error', err instanceof Error ? err.message : '凭据加载失败，请重试')
+  } finally { preparing.value = false }
 }
 
 const filteredCerts = computed(() => {
@@ -123,6 +138,16 @@ const filteredCerts = computed(() => {
     if (statusFilter.value !== 'all') {
       if (statusFilter.value === 'issue') {
         if (c.status !== 'error' && c.status !== 'expired') return false
+      } else if (statusFilter.value === 'due') {
+        if (!c.due_next) return false
+      } else if (statusFilter.value === 'review') {
+        if (!c.needs_review) return false
+      } else if (statusFilter.value === 'retry') {
+        if (!c.next_retry_at || !c.auto_renew) return false
+      } else if (statusFilter.value === 'stale') {
+        if (!c.deployment_stale) return false
+      } else if (statusFilter.value === 'sync') {
+        if (c.deployment_total === c.deployment_success) return false
       } else if (c.status !== statusFilter.value) {
         return false
       }
@@ -138,29 +163,29 @@ const filteredCerts = computed(() => {
 
 function syncBadge(c: CertificateDTO) {
   if (c.deployment_total === 0) {
-    return { text: '未绑定', cls: 'bg-slate-100 text-slate-500' }
+    return { text: '无启用目标', cls: 'bg-slate-100 text-slate-500' }
   }
   if (c.deployment_failed > 0) {
     return {
-      text: `${c.deployment_success}/${c.deployment_total} 成功，${c.deployment_failed} 失败`,
+      text: `${c.deployment_success}/${c.deployment_total} 已验证，${c.deployment_failed} 失败`,
       cls: 'bg-rose-50 text-rose-700',
     }
   }
   if (c.deployment_success === c.deployment_total) {
     return {
-      text: `${c.deployment_success}/${c.deployment_total} 已同步`,
+      text: `${c.deployment_success}/${c.deployment_total} 已验证`,
       cls: 'bg-emerald-50 text-emerald-700',
     }
   }
   return {
-    text: `${c.deployment_success}/${c.deployment_total} 待同步`,
+    text: `${c.deployment_success}/${c.deployment_total} 已验证`,
     cls: 'bg-amber-50 text-amber-700',
   }
 }
 
 function daysProgressPercent(c: CertificateDTO): number {
   if (c.days_remaining === undefined || c.days_remaining === null) return 0
-  return Math.max(0, Math.min(100, Math.round((c.days_remaining / 90) * 100)))
+  return Math.max(0, Math.min(100, Math.round((c.days_remaining / (lifetime(c) || Math.max(1, c.days_remaining))) * 100)))
 }
 
 function daysProgressColor(c: CertificateDTO): string {
@@ -191,29 +216,29 @@ const certForm = reactive({
   dns_credential_id: 0,
   zone_override: '',
   key_type: 'EC256' as KeyType,
+  inherit_renew: true,
   renew_before_days: 30,
   auto_renew: true,
 })
 
-function wildcardForDomain(domain: string): string {
-  const clean = domain.trim().replace(/^\*\./, '')
-  return clean && clean.includes('.') ? `*.${clean}` : ''
-}
-
-function syncWildcardInSANs(enabled: boolean) {
-  const wild = wildcardForDomain(certForm.domain)
-  if (!wild) return
-  const list = parseSANs(certForm.sansText)
-  if (enabled) {
-    if (!list.includes(wild)) {
-      list.unshift(wild)
-    }
-  } else {
-    const idx = list.indexOf(wild)
-    if (idx !== -1) list.splice(idx, 1)
-  }
-  certForm.sansText = list.join('\n')
-}
+const threshold = computed(() => Number(certForm.inherit_renew ? globalDays.value : certForm.renew_before_days))
+const wildcard = computed(() => {
+  const primary = dnsName(certForm.domain)
+  return primary && !primary.startsWith('*.') ? '*.' + primary : ''
+})
+const requestNames = computed(() => {
+  const raw = [certForm.domain, ...certForm.sansText.split(/[\s,，]+/).filter(Boolean)]
+  if (includeWildcard.value && wildcard.value) raw.push(wildcard.value)
+  const names = [...new Set(raw.map(name => dnsName(name)))]
+  const zone = dnsName(certForm.zone_override, false)
+  let invalid = ''
+  if (!names[0]) invalid = '请输入有效主域名'
+  else if (names.includes('')) invalid = '附加域名格式无效，通配符只能放在域名最左侧'
+  else if (names.length > 100) invalid = '每张证书最多包含 100 个域名'
+  else if (certForm.zone_override.trim() && !zone) invalid = '请填写有效的 Zone'
+  else if (zone && names.some(name => !coveredBy(name, zone))) invalid = '所有域名都必须属于所选 Zone'
+  return { names, zone, invalid }
+})
 
 function openCreateCert() {
   editingCert.value = null
@@ -229,7 +254,8 @@ function openCreateCert() {
     dns_credential_id: defaultDNS?.id || 0,
     zone_override: '',
     key_type: 'EC256',
-    renew_before_days: 30,
+    inherit_renew: true,
+    renew_before_days: globalDays.value,
     auto_renew: true,
   })
   matchedZoneHint.value = ''
@@ -239,126 +265,88 @@ function openCreateCert() {
 function openEditCert(c: CertificateDTO) {
   editingCert.value = c
   certAdvancedOpen.value = false
-  const wild = wildcardForDomain(c.domain)
+  const wild = c.domain.startsWith('*.') ? '' : '*.' + c.domain
   includeWildcard.value = Boolean(wild && (c.sans || []).includes(wild))
   Object.assign(certForm, {
     name: c.name,
     domain: c.domain,
-    sansText: (c.sans || []).join('\n'),
+    sansText: (c.sans || []).filter(s => s !== wild).join('\n'),
     ca_account_id: c.ca_account_id,
     dns_credential_id: c.dns_credential_id,
     zone_override: c.zone_override || '',
     key_type: (c.key_type || 'EC256') as KeyType,
-    renew_before_days: c.renew_before_days || 30,
+    inherit_renew: c.inherit_renew,
+    renew_before_days: c.renew_before_days,
     auto_renew: c.auto_renew,
   })
   matchedZoneHint.value = ''
   certModalOpen.value = true
 }
 
-async function previewMatchedZone() {
-  const credId = certForm.dns_credential_id
-  const domain = certForm.domain.trim()
-  if (!credId || !domain || !domain.includes('.')) {
-    matchedZoneHint.value = ''
-    zonePreviewLoading.value = false
-    return
-  }
+// Cache the visible zones for this credential while editing. Typing or
+// changing SANs should not trigger one provider request per name.
+let zoneCache: { id: number; zones: string[] } | undefined
+let zoneRequest: AbortController | undefined
+watch([certModalOpen, () => certForm.dns_credential_id, requestNames], ([open, id, input]) => {
   const seq = ++zonePreviewSeq
-  zonePreviewLoading.value = true
-  try {
-    const res = await matchDNSZones(credId, domain)
-    if (seq !== zonePreviewSeq) return
-    matchedZoneHint.value = res.matched_zone || '未匹配到可见 Zone'
-  } catch {
-    if (seq === zonePreviewSeq) matchedZoneHint.value = ''
-  } finally {
-    if (seq === zonePreviewSeq) zonePreviewLoading.value = false
+  if (zonePreviewTimer !== null) window.clearTimeout(zonePreviewTimer)
+  zoneRequest?.abort()
+  matchedZoneHint.value = ''
+  zonePreviewLoading.value = false
+  if (!open) zoneCache = undefined
+  if (!open || !id || input.invalid) return
+  const preview = async () => {
+    zonePreviewLoading.value = true
+    try {
+      if (zoneCache?.id !== id) {
+        zoneRequest = new AbortController()
+        const res = await matchDNSZones(id, input.names[0], zoneRequest.signal)
+        if (seq !== zonePreviewSeq) return
+        zoneCache = { id, zones: (res.zones || []).map(z => dnsName(z.name, false)).filter(Boolean).sort((a,b) => b.length-a.length) }
+      }
+      const matches = input.names.map(name => zoneCache?.zones.find(z => (!input.zone || z === input.zone) && coveredBy(name, z)))
+      const missing = input.names.filter((_, i) => !matches[i])
+      matchedZoneHint.value = missing.length ? '未匹配 ' + missing.join('、') : [...new Set(matches)].join('、')
+    } catch {
+      if (seq === zonePreviewSeq) matchedZoneHint.value = '暂时无法预览，签发前将再次核对'
+    } finally {
+      if (seq === zonePreviewSeq) zonePreviewLoading.value = false
+    }
   }
-}
-
-watch([() => certForm.dns_credential_id, () => certForm.domain], () => {
-  if (zonePreviewTimer !== null) {
-    window.clearTimeout(zonePreviewTimer)
-    zonePreviewTimer = null
-  }
-  if (!certModalOpen.value) return
-  if (includeWildcard.value) {
-    syncWildcardInSANs(true)
-  }
-  zonePreviewTimer = window.setTimeout(() => {
-    void previewMatchedZone()
-  }, 500)
+  zonePreviewTimer = window.setTimeout(preview, zoneCache?.id === id ? 0 : 500)
 })
 
-function parseSANs(text: string): string[] {
-  return Array.from(
-    new Set(
-      text
-        .split(/[\n,\s]+/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ),
-  )
-}
-
 async function submitCert(issueNow = false) {
-  const domain = certForm.domain.trim()
-  if (!domain) {
-    showToast('warning', '请填写主域名')
-    return
+  if (certSaving.value) return
+  const { names: [domain, ...sans], zone, invalid } = requestNames.value
+  if (invalid) return showToast('warning', invalid)
+  if (!certForm.ca_account_id || !certForm.dns_credential_id) return showToast('warning', '请先选择 CA 账户与 DNS 凭据')
+  const days = threshold.value
+  if (!Number.isInteger(days) || days < 1 || days > 365) {
+    certAdvancedOpen.value = true
+    return showToast('warning', '续期提前天数须为 1 至 365 的整数')
   }
-  if (!certForm.ca_account_id || !certForm.dns_credential_id) {
-    showToast('warning', '请先选择 CA 账户与 DNS 凭据')
-    return
+  const prior = editingCert.value
+  if (prior && domain !== prior.domain && !confirm(`将把 ${prior.domain} 改为 ${domain}，重置签发状态并清理旧的内部证书文件。现有部署路径会保留，${prior.deployment_total} 个启用目标可能在下次签发后被覆盖。确认修改吗？`)) return
+  const input = {
+    name: certForm.name.trim() || domain, domain, sans,
+    ca_account_id: certForm.ca_account_id, dns_credential_id: certForm.dns_credential_id,
+    zone_override: zone, key_type: certForm.key_type, auto_renew: certForm.auto_renew,
+    inherit_renew: certForm.inherit_renew,
+    renew_before_days: certForm.inherit_renew ? undefined : days,
   }
-
-  const name = certForm.name.trim() || domain
-  const sans = parseSANs(certForm.sansText)
-
   certSaving.value = true
   try {
-    if (editingCert.value) {
-      await updateCertificate(editingCert.value.id, {
-        name,
-        domain,
-        sans,
-        ca_account_id: certForm.ca_account_id,
-        dns_credential_id: certForm.dns_credential_id,
-        zone_override: certForm.zone_override.trim(),
-        key_type: certForm.key_type,
-        renew_before_days: Number(certForm.renew_before_days),
-        auto_renew: certForm.auto_renew,
-      })
-      showToast('success', '证书配置已更新')
-      certModalOpen.value = false
-      await loadAll()
-    } else {
-      const created = await createCertificate({
-        name,
-        domain,
-        sans,
-        ca_account_id: certForm.ca_account_id,
-        dns_credential_id: certForm.dns_credential_id,
-        zone_override: certForm.zone_override.trim(),
-        key_type: certForm.key_type,
-        renew_before_days: Number(certForm.renew_before_days),
-        auto_renew: certForm.auto_renew,
-      })
-      certModalOpen.value = false
-      if (issueNow) {
-        showToast('success', '证书已创建，正在触发签发...')
-        await handleIssueCert(created)
-      } else {
-        showToast('success', '证书已创建')
-        await loadAll()
-      }
-    }
+    const saved = prior
+      ? await updateCertificate(prior.id, { ...input, config_version: prior.config_version })
+      : await createCertificate(input)
+    remember(saved)
+    certModalOpen.value = false
+    showToast('success', prior ? '证书配置已更新' : '证书已创建')
+    if (!prior && issueNow) await handleIssueCert(saved)
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '保存证书失败')
-  } finally {
-    certSaving.value = false
-  }
+  } finally { certSaving.value = false }
 }
 
 // ============================================================================
@@ -370,48 +358,59 @@ const selectedCert = ref<CertificateDTO | null>(null)
 const loadedJobsCertId = ref<number | null>(null)
 const loadedDepsCertId = ref<number | null>(null)
 
-async function openDrawer(c: CertificateDTO, tab: 'info' | 'jobs' | 'deployments' = 'info') {
-  const isNewCert = selectedCert.value?.id !== c.id
+let drawerVersion = 0
+let focusJob: number | undefined
+let reading: AbortController | undefined
+let readingTargets: AbortController | undefined
+const detailError = ref('')
+const deploymentError = ref('')
+
+function openDrawer(c: CertificateDTO, tab: 'info' | 'jobs' | 'deployments' = 'info', jobId?: number) {
+  closeDrawer()
   selectedCert.value = c
+  focusJob = jobId
   drawerTab.value = tab
   drawerOpen.value = true
-  if (isNewCert) {
-    loadedJobsCertId.value = null
-    loadedDepsCertId.value = null
-  }
-  const tasks: Promise<unknown>[] = [refreshCertDetail(c.id)]
-  if (tab === 'jobs') {
-    tasks.push(loadJobs(c.id))
-  } else if (tab === 'deployments') {
-    tasks.push(loadCertDeployments(c.id))
-  }
-  await Promise.all(tasks)
+  void refreshCertDetail(c.id)
 }
 
-watch(drawerTab, (tab) => {
-  if (!drawerOpen.value || !selectedCert.value) return
-  const id = selectedCert.value.id
+watch([drawerOpen, drawerTab, () => selectedCert.value?.id], ([open, tab, id]) => {
+  if (!open || !id) return
   if (tab === 'jobs' && loadedJobsCertId.value !== id) {
-    void loadJobs(id)
-  } else if (tab === 'deployments' && loadedDepsCertId.value !== id) {
+    loadedJobsCertId.value = id
+    void loadJobs(id, focusJob)
+    focusJob = undefined
+  } else if (tab === 'deployments' && loadedDepsCertId.value !== id && !deploymentsLoading.value) {
     void loadCertDeployments(id)
   }
-})
+}, { flush: 'sync' })
 
 async function refreshCertDetail(certId: number) {
+  if (!drawerOpen.value || selectedCert.value?.id !== certId) return
+  reading?.abort()
+  reading = new AbortController()
+  const { signal } = reading
+  detailError.value = ''
   try {
-    const fresh = await getCertificate(certId)
-    selectedCert.value = fresh
-    const idx = certs.value.findIndex((c) => c.id === certId)
-    if (idx !== -1) certs.value[idx] = fresh
-  } catch {
-    // ignore
+    const fresh = await getCertificate(certId, signal)
+    if (!signal.aborted && fresh.id === certId) remember(fresh)
+  } catch (err) {
+    if (!signal.aborted) detailError.value = err instanceof Error ? err.message : '加载详情失败'
   }
 }
 
 function closeDrawer() {
-  stopStreamAndPolling()
+  drawerVersion++
   drawerOpen.value = false
+  reading?.abort()
+  readingTargets?.abort()
+  resetJobs()
+  loadedJobsCertId.value = loadedDepsCertId.value = null
+  selectedCert.value = null
+  certDeployments.value = []
+  logTarget.value = null
+  deploymentsLoading.value = deployModalOpen.value = privkeyConfirmOpen.value = false
+  deploymentError.value = ''
 }
 
 // --- Tab 1: PEM Copy & ZIP Export ---
@@ -420,9 +419,11 @@ const privkeyConfirmOpen = ref(false)
 
 async function handleCopyFullchain() {
   if (!selectedCert.value) return
+  const version = drawerVersion
   copyingPEM.value = true
   try {
     const res = await exportCertificatePEM(selectedCert.value.id, { include_private_key: false })
+    if (version !== drawerVersion) return
     const ok = await copyToClipboard(res.fullchain_pem)
     showToast(ok ? 'success' : 'error', ok ? '已复制 Fullchain PEM' : '复制失败')
   } catch (err) {
@@ -434,9 +435,11 @@ async function handleCopyFullchain() {
 
 async function handleCopyPrivkey() {
   if (!selectedCert.value) return
+  const version = drawerVersion
   copyingPEM.value = true
   try {
     const res = await exportCertificatePEM(selectedCert.value.id, { include_private_key: true })
+    if (version !== drawerVersion) return
     if (!res.privkey_pem) {
       showToast('warning', '私钥不可用，请确认证书已签发')
       return
@@ -454,6 +457,7 @@ async function handleCopyPrivkey() {
 async function handleDownloadBundle() {
   if (!selectedCert.value) return
   try {
+    if (!confirm(`导出的 ZIP 包含 ${selectedCert.value.domain} 的证书链与未加密私钥，请仅保存到受信任的位置。确认下载吗？`)) return
     await downloadCertificateBundle(selectedCert.value.id)
     showToast('success', '证书包 ZIP 下载已开始')
   } catch (err) {
@@ -462,172 +466,22 @@ async function handleDownloadBundle() {
 }
 
 // --- Tab 2: Issuance Jobs + SSE + Polling Fallback ---
-const jobs = ref<CertJobDTO[]>([])
-const activeJob = ref<CertJobDTO | null>(null)
-const liveStages = ref<CertJobStage[]>([])
-const liveLogs = ref<string[]>([])
-const streamMode = ref<'idle' | 'sse' | 'polling' | 'done'>('idle')
 const issuingCertId = ref<number | null>(null)
-
-let eventSource: EventSource | null = null
-let pollTimer: number | null = null
-
-function stopStreamAndPolling() {
-  if (eventSource) {
-    eventSource.close()
-    eventSource = null
-  }
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer)
-    pollTimer = null
-  }
-}
-
-async function loadJobs(certId: number, focusJobId?: number) {
-  try {
-    const list = await listCertificateJobs(certId)
-    jobs.value = list
-    loadedJobsCertId.value = certId
-    if (list.length === 0) {
-      activeJob.value = null
-      liveStages.value = [...DEFAULT_STAGES]
-      liveLogs.value = []
-      streamMode.value = 'idle'
-      stopStreamAndPolling()
-      return
-    }
-    const target = focusJobId ? list.find((j) => j.id === focusJobId) || list[0] : list[0]
-    selectJob(target)
-  } catch (err) {
-    showToast('error', err instanceof Error ? err.message : '加载签发任务失败')
-  }
-}
-
-function selectJob(job: CertJobDTO) {
-  stopStreamAndPolling()
-  activeJob.value = job
-  liveStages.value = job.stages && job.stages.length > 0 ? [...job.stages] : [...DEFAULT_STAGES]
-  liveLogs.value = job.logs ? job.logs.split('\n').filter((l) => l.length > 0) : []
-
-  if (job.status === 'pending' || job.status === 'running') {
-    connectSSE(job.id)
-  } else {
-    streamMode.value = 'done'
-  }
-}
-
-function applySSEEvent(
-  ev: CertJobSSEEvent,
-  replayState?: { prefix: string[]; idx: number },
-) {
-  if (!activeJob.value || activeJob.value.id !== ev.job_id) return
-  activeJob.value.status = ev.status
-  activeJob.value.current_stage = ev.current_stage
-  if (ev.error_message) activeJob.value.error_message = ev.error_message
-  if (ev.stages && ev.stages.length > 0) {
-    liveStages.value = ev.stages
-    activeJob.value.stages = ev.stages
-  }
-  if (ev.log_line) {
-    if (replayState && replayState.idx < replayState.prefix.length) {
-      if (ev.log_line === replayState.prefix[replayState.idx]) {
-        replayState.idx++
-      } else {
-        replayState.idx = replayState.prefix.length
-        liveLogs.value.push(ev.log_line)
-      }
-    } else {
-      liveLogs.value.push(ev.log_line)
-    }
-  }
-  if (ev.type === 'done' || ev.status === 'success' || ev.status === 'failed') {
-    streamMode.value = 'done'
-    stopStreamAndPolling()
-    if (selectedCert.value) {
-      void refreshCertDetail(selectedCert.value.id)
-      void loadCertDeployments(selectedCert.value.id)
-    }
-  }
-}
-
-function connectSSE(jobId: number) {
-  const initialLogs = [...liveLogs.value]
-  stopStreamAndPolling()
-  streamMode.value = 'sse'
-
-  const replayState = { prefix: initialLogs, idx: 0 }
-  const es = new EventSource(getCertJobStreamUrl(jobId), { withCredentials: true })
-  eventSource = es
-
-  const parseAndApply = (raw: string) => {
-    try {
-      const payload = JSON.parse(raw) as CertJobSSEEvent
-      applySSEEvent(payload, replayState)
-    } catch {
-      // ignore malformed frame
-    }
-  }
-
-  es.addEventListener('stage', (e) => parseAndApply((e as MessageEvent).data))
-  es.addEventListener('log', (e) => parseAndApply((e as MessageEvent).data))
-  es.addEventListener('done', (e) => parseAndApply((e as MessageEvent).data))
-  es.onmessage = (e) => parseAndApply(e.data)
-
-  es.onerror = () => {
-    // Only fallback to polling if job is still active
-    es.close()
-    if (eventSource === es) eventSource = null
-    if (
-      activeJob.value &&
-      activeJob.value.id === jobId &&
-      activeJob.value.status !== 'success' &&
-      activeJob.value.status !== 'failed'
-    ) {
-      startPollingFallback(jobId)
-    }
-  }
-}
-
-function startPollingFallback(jobId: number) {
-  if (pollTimer !== null) return
-  streamMode.value = 'polling'
-
-  const pollOnce = async () => {
-    try {
-      const fresh = await getCertJob(jobId)
-      if (!activeJob.value || activeJob.value.id !== jobId) {
-        stopStreamAndPolling()
-        return
-      }
-      activeJob.value = fresh
-      liveStages.value = fresh.stages && fresh.stages.length > 0 ? fresh.stages : [...DEFAULT_STAGES]
-      liveLogs.value = fresh.logs ? fresh.logs.split('\n').filter((l) => l.length > 0) : []
-      if (fresh.status === 'success' || fresh.status === 'failed') {
-        streamMode.value = 'done'
-        stopStreamAndPolling()
-        if (selectedCert.value) {
-          await refreshCertDetail(selectedCert.value.id)
-          await loadCertDeployments(selectedCert.value.id)
-        }
-      }
-    } catch {
-      // keep polling silently on transient network blip
-    }
-  }
-
-  void pollOnce()
-  pollTimer = window.setInterval(pollOnce, 2000)
-}
+const { jobs, moreJobs, loadingJobs, jobError, loadOlderJobs, loadJobs, selectJob,
+  activeJob, liveStages, liveLogs, truncated, streamMode, resetJobs } = useJobHistory((id) => {
+  loadedDepsCertId.value = null
+  if (drawerTab.value === 'deployments') void loadCertDeployments(id)
+  void refreshCertDetail(id)
+})
 
 async function handleIssueCert(c: CertificateDTO) {
+  if (issuingCertId.value) return
+  const version = drawerVersion
   issuingCertId.value = c.id
   try {
     const res = await issueCertificate(c.id)
     showToast('info', `签发任务 #${res.job_id} 已触发`)
-    selectedCert.value = c
-    drawerTab.value = 'jobs'
-    drawerOpen.value = true
-    await Promise.all([loadAll(), loadJobs(c.id, res.job_id), loadCertDeployments(c.id)])
+    if (version === drawerVersion) openDrawer(c, 'jobs', res.job_id)
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '触发签发失败')
   } finally {
@@ -664,71 +518,53 @@ const deployForm = reactive({
 })
 
 async function loadCertDeployments(certId: number) {
+  if (!drawerOpen.value || selectedCert.value?.id !== certId) return
+  readingTargets?.abort()
+  readingTargets = new AbortController()
+  const { signal } = readingTargets
   deploymentsLoading.value = true
+  deploymentError.value = ''
   try {
-    certDeployments.value = await listCertificateDeployments(certId)
+    const rows = await listCertificateDeployments(certId, signal)
+    if (signal.aborted) return
+    certDeployments.value = rows
     loadedDepsCertId.value = certId
   } catch (err) {
-    showToast('error', err instanceof Error ? err.message : '加载部署目标失败')
+    if (!signal.aborted) deploymentError.value = err instanceof Error ? err.message : '加载部署目标失败'
   } finally {
-    deploymentsLoading.value = false
+    if (!signal.aborted) deploymentsLoading.value = false
   }
 }
 
-const deployPreviewTlsSnippet = computed(() => {
-  if (!selectedCert.value) return ''
-  const host = hosts.value.find((h) => h.id === deployForm.host_id)
-  const hostRoot = (host?.caddy_host_cert_dir || '/opt/caddy/certs').replace(/\/+$/, '') || '/'
-  const containerRoot = (host?.caddy_container_cert_dir || '/certs').replace(/\/+$/, '') || '/'
-  const mapPath = (p: string) => {
-    const trimmed = p.trim()
-    if (!trimmed) return ''
-    if (trimmed.startsWith(`${hostRoot}/`)) {
-      const rel = trimmed.slice(hostRoot.length)
-      return containerRoot === '/' ? rel : `${containerRoot}${rel}`
-    }
-    return trimmed
-  }
-  const fc = mapPath(deployForm.fullchain_path)
-  const pk = mapPath(deployForm.privkey_path)
-  return fc && pk ? `tls ${fc} ${pk}` : ''
-})
+async function refreshDeployment(id: number) {
+  await Promise.all([loadCertDeployments(id), refreshCertDetail(id)])
+}
+
+const preparingDeploy = ref(false)
+async function prepareDeploy(target?: DeploymentDTO) {
+  if (preparingDeploy.value || deploySaving.value || !selectedCert.value) return
+  const version = drawerVersion
+  preparingDeploy.value = true
+  try {
+    const list = await listHosts()
+    if (version !== drawerVersion) return
+    hosts.value = list
+    if (target) openEditDeployment(target)
+    else openCreateDeployment()
+  } catch (err) {
+    if (version === drawerVersion) showToast('error', err instanceof Error ? err.message : '加载主机失败')
+  } finally { preparingDeploy.value = false }
+}
+
+const deployPreviewTlsSnippet = computed(() =>
+  tlsSnippet(hosts.value.find((h) => h.id === deployForm.host_id), deployForm),
+)
 
 function applyDeploymentDefaultsForHost(hostId: number, template: DeployTemplate) {
-  if (!selectedCert.value) return
   const host = hosts.value.find((h) => h.id === hostId)
-  if (!host) return
-
-  const baseCertDir = (host.caddy_host_cert_dir || '/opt/caddy/certs').replace(/\/+$/, '')
-  const subDir = `${baseCertDir}/${certSubdirName(selectedCert.value.domain, selectedCert.value.id)}`
-  deployForm.fullchain_path = `${subDir}/fullchain.pem`
-  deployForm.privkey_path = `${subDir}/privkey.pem`
-  deployForm.issuer_path = `${subDir}/issuer.pem`
-
-  if (!deployForm.name) {
-    deployForm.name = `${host.name} Caddy`
-  }
-
-  if (template === 'caddy_docker') {
-    deployForm.reload_mode = 'docker_exec'
-    const container = host.caddy_container || 'caddy'
-    const caddyfile = host.caddy_container_caddyfile || '/etc/caddy/Caddyfile'
-    deployForm.reload_command = `docker exec '${container}' caddy reload --config '${caddyfile}' --force`
-  } else if (template === 'local_dir') {
-    deployForm.reload_mode = 'none'
-    deployForm.reload_command = ''
-  } else {
-    deployForm.reload_mode = 'custom_cmd'
-    deployForm.reload_command = ''
-  }
-
-  if (!deployForm.tls_verify_host && host.host && !host.is_local) {
-    deployForm.tls_verify_host = host.host
-  }
-  if (!deployForm.tls_verify_sni) {
-    const d = selectedCert.value.domain
-    deployForm.tls_verify_sni = d.startsWith('*.') ? d.slice(2) : d
-  }
+  if (!selectedCert.value || !host) return
+  Object.assign(deployForm, deploymentDefaults(host, selectedCert.value, template))
+  if (!deployForm.name) deployForm.name = `${host.name} Caddy`
 }
 
 function openCreateDeployment() {
@@ -782,7 +618,7 @@ function openEditDeployment(d: DeploymentDTO) {
     key_file_mode: d.key_file_mode || '0600',
     reload_mode: d.reload_mode as ReloadMode,
     reload_command: d.reload_command,
-    reload_webhook_url: d.reload_webhook_url,
+    reload_webhook_url: '',
     tls_verify_enabled: d.tls_verify_enabled,
     tls_verify_host: d.tls_verify_host,
     tls_verify_port: d.tls_verify_port || 443,
@@ -809,7 +645,9 @@ function onTemplateChange() {
 }
 
 async function submitDeployment() {
-  if (!selectedCert.value) return
+  if (!selectedCert.value || deploySaving.value) return
+  const id = selectedCert.value.id
+  const version = drawerVersion
   if (!deployForm.host_id || !deployForm.name.trim()) {
     showToast('warning', '请选择主机并填写部署名称')
     return
@@ -821,48 +659,37 @@ async function submitDeployment() {
 
   deploySaving.value = true
   try {
+    const input = {
+      name: deployForm.name.trim(),
+      template: deployForm.template,
+      enabled: deployForm.enabled,
+      fullchain_path: deployForm.fullchain_path.trim(),
+      privkey_path: deployForm.privkey_path.trim(),
+      issuer_path: deployForm.issuer_path.trim(),
+      cert_file_mode: deployForm.cert_file_mode.trim(),
+      key_file_mode: deployForm.key_file_mode.trim(),
+      reload_mode: deployForm.reload_mode,
+      reload_command: deployForm.reload_command.trim(),
+      reload_webhook_url: deployForm.reload_webhook_url.trim(),
+      tls_verify_enabled: deployForm.tls_verify_enabled,
+      tls_verify_host: deployForm.tls_verify_host.trim(),
+      tls_verify_port: Number(deployForm.tls_verify_port) || 443,
+      tls_verify_sni: deployForm.tls_verify_sni.trim(),
+    }
     if (editingDeploy.value) {
-      await updateDeployment(editingDeploy.value.id, {
-        name: deployForm.name.trim(),
-        template: deployForm.template,
-        enabled: deployForm.enabled,
-        fullchain_path: deployForm.fullchain_path.trim(),
-        privkey_path: deployForm.privkey_path.trim(),
-        issuer_path: deployForm.issuer_path.trim(),
-        cert_file_mode: deployForm.cert_file_mode.trim(),
-        key_file_mode: deployForm.key_file_mode.trim(),
-        reload_mode: deployForm.reload_mode,
-        reload_command: deployForm.reload_command.trim(),
-        reload_webhook_url: deployForm.reload_webhook_url.trim(),
-        tls_verify_enabled: deployForm.tls_verify_enabled,
-        tls_verify_host: deployForm.tls_verify_host.trim(),
-        tls_verify_port: Number(deployForm.tls_verify_port) || 443,
-        tls_verify_sni: deployForm.tls_verify_sni.trim(),
+      const previous = editingDeploy.value
+      await updateDeployment(previous.id, {
+        ...input,
+        reload_webhook_url: input.reload_webhook_url || (previous.reload_mode === input.reload_mode ? undefined : ''),
       })
       showToast('success', '部署目标已更新')
     } else {
-      await createCertificateDeployment(selectedCert.value.id, {
-        host_id: deployForm.host_id,
-        name: deployForm.name.trim(),
-        template: deployForm.template,
-        enabled: deployForm.enabled,
-        fullchain_path: deployForm.fullchain_path.trim(),
-        privkey_path: deployForm.privkey_path.trim(),
-        issuer_path: deployForm.issuer_path.trim(),
-        cert_file_mode: deployForm.cert_file_mode.trim(),
-        key_file_mode: deployForm.key_file_mode.trim(),
-        reload_mode: deployForm.reload_mode,
-        reload_command: deployForm.reload_command.trim(),
-        reload_webhook_url: deployForm.reload_webhook_url.trim(),
-        tls_verify_enabled: deployForm.tls_verify_enabled,
-        tls_verify_host: deployForm.tls_verify_host.trim(),
-        tls_verify_port: Number(deployForm.tls_verify_port) || 443,
-        tls_verify_sni: deployForm.tls_verify_sni.trim(),
-      })
+      await createCertificateDeployment(id, { ...input, host_id: deployForm.host_id })
       showToast('success', '部署目标已添加')
     }
+    if (version !== drawerVersion) return
     deployModalOpen.value = false
-    await Promise.all([loadCertDeployments(selectedCert.value.id), loadAll()])
+    await refreshDeployment(id)
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '保存部署目标失败')
   } finally {
@@ -875,7 +702,9 @@ async function handlePushDeployment(d: DeploymentDTO) {
   try {
     const log = await pushDeployment(d.id)
     if (log.status === 'success') {
-      if (d.tls_verify_enabled && !log.tls_verified && log.error_message) {
+      if (!d.tls_verify_enabled) {
+        showToast('info', `「${d.name}」已写入，未启用 TLS 校验`)
+      } else if (!log.tls_verified) {
         showToast('warning', `「${d.name}」证书已写入，首次 TLS 指纹尚未生效；请更新 Caddyfile 后再次推送验证`)
       } else {
         showToast('success', `「${d.name}」推送并校验成功`)
@@ -883,9 +712,7 @@ async function handlePushDeployment(d: DeploymentDTO) {
     } else {
       showToast('error', `「${d.name}」推送失败: ${log.error_message || '请查看部署日志'}`)
     }
-    if (selectedCert.value) {
-      await Promise.all([loadCertDeployments(selectedCert.value.id), loadAll()])
-    }
+    await refreshDeployment(d.certificate_id)
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '推送失败')
   } finally {
@@ -894,25 +721,7 @@ async function handlePushDeployment(d: DeploymentDTO) {
 }
 
 // --- Deploy Logs Modal ---
-const logsModalOpen = ref(false)
-const logsTargetName = ref('')
-const logsTargetTlsEnabled = ref(true)
-const deployLogs = ref<DeployLog[]>([])
-const deployLogsLoading = ref(false)
-
-async function openDeployLogs(d: DeploymentDTO) {
-  logsTargetName.value = d.name
-  logsTargetTlsEnabled.value = d.tls_verify_enabled
-  logsModalOpen.value = true
-  deployLogsLoading.value = true
-  try {
-    deployLogs.value = await listDeploymentLogs(d.id)
-  } catch (err) {
-    showToast('error', err instanceof Error ? err.message : '加载部署日志失败')
-  } finally {
-    deployLogsLoading.value = false
-  }
-}
+const logTarget = ref<DeploymentDTO | null>(null)
 
 // ============================================================================
 // Delete Confirmations (Cert & Deployment)
@@ -932,7 +741,7 @@ function requestDeleteCert(c: CertificateDTO) {
       closeDrawer()
     }
     showToast('success', '证书已删除')
-    await loadAll()
+    certs.value = certs.value.filter(cert => cert.id !== c.id)
   }
   confirmOpen.value = true
 }
@@ -943,9 +752,7 @@ function requestDeleteDeployment(d: DeploymentDTO) {
   pendingDeleteFn = async () => {
     await deleteDeployment(d.id)
     showToast('success', '部署目标已删除')
-    if (selectedCert.value) {
-      await Promise.all([loadCertDeployments(selectedCert.value.id), loadAll()])
-    }
+    await refreshDeployment(d.certificate_id)
   }
   confirmOpen.value = true
 }
@@ -977,7 +784,14 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  stopStreamAndPolling()
+  mounted = false
+  ++drawerVersion
+  ++listVersion
+  ++zonePreviewSeq
+  if (zonePreviewTimer !== null) window.clearTimeout(zonePreviewTimer)
+  zoneRequest?.abort()
+  reading?.abort()
+  readingTargets?.abort()
 })
 </script>
 
@@ -988,7 +802,7 @@ onUnmounted(() => {
       <div>
         <h1 class="text-2xl font-bold tracking-tight text-slate-900">证书管理</h1>
         <p class="mt-1 text-sm text-slate-500">
-          全生命周期管理 ACME 证书、实时签发追踪与多主机纯推送部署
+          管理 ACME 证书、续期计划与主机部署
         </p>
       </div>
       <div class="flex items-center gap-2.5">
@@ -1003,7 +817,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700"
-          @click="openCreateCert"
+          :aria-busy="preparing" @click="prepare(null)"
         >
           <Plus class="h-4 w-4" />
           新建证书
@@ -1013,12 +827,12 @@ onUnmounted(() => {
 
     <!-- Filter & Search Bar -->
     <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm">
-      <div class="relative min-w-[240px] flex-1 sm:max-w-xs">
+      <div class="relative w-full sm:max-w-xs">
         <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
         <input
           v-model="searchQuery"
           type="text"
-          placeholder="搜索名称、主域名或 SAN..."
+          aria-label="搜索证书" placeholder="名称、主域名或 SAN"
           class="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-9 pr-3 text-sm focus:border-indigo-500 focus:bg-white focus:outline-none"
         />
       </div>
@@ -1032,6 +846,11 @@ onUnmounted(() => {
             { id: 'issue', label: '异常/过期' },
             { id: 'issuing', label: '签发中' },
             { id: 'pending', label: '待签发' },
+            { id: 'due', label: '下次下单' },
+            { id: 'review', label: '待核对' },
+            { id: 'retry', label: '等待重试' },
+            { id: 'stale', label: '指纹偏差' },
+            { id: 'sync', label: '未全部验证' },
           ]"
           :key="f.id"
           type="button"
@@ -1041,7 +860,7 @@ onUnmounted(() => {
               ? 'bg-white text-slate-900 shadow-sm'
               : 'text-slate-600 hover:text-slate-900'
           "
-          @click="statusFilter = f.id"
+          :aria-pressed="statusFilter === f.id" @click="statusFilter = f.id"
         >
           {{ f.label }}
         </button>
@@ -1050,7 +869,10 @@ onUnmounted(() => {
 
     <!-- Certificate Table -->
     <div class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-      <div v-if="loading && certs.length === 0" class="p-12 text-center text-sm text-slate-500">
+      <p v-if="listError" role="alert" class="p-5 text-sm text-rose-700">
+        {{ listError }} <button type="button" class="underline" @click="loadAll">重试</button>
+      </p>
+      <div v-else-if="loading && certs.length === 0" class="p-12 text-center text-sm text-slate-500">
         正在加载证书列表...
       </div>
       <div v-else-if="filteredCerts.length === 0" class="p-12 text-center">
@@ -1058,14 +880,44 @@ onUnmounted(() => {
         <h3 class="mt-3 text-sm font-semibold text-slate-900">暂无匹配的证书</h3>
         <p class="mt-1 text-xs text-slate-500">点击「新建证书」配置域名并触发 DNS-01 自动签发</p>
       </div>
-      <div v-else class="overflow-x-auto">
+      <template v-else>
+      <div class="divide-y divide-slate-200 lg:hidden">
+        <article v-for="c in filteredCerts" :key="c.id" class="space-y-3 p-4">
+          <div class="flex items-start justify-between gap-2">
+            <button type="button" class="min-w-0 break-all text-left font-semibold text-indigo-800" @click="openDrawer(c)">{{ c.domain }}</button>
+            <StatusBadge class="shrink-0" :status="c.status" />
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-xs text-slate-700">
+            <span>{{ c.days_remaining == null ? '尚未签发' : `剩余 ${c.days_remaining} 天` }}</span>
+            <span class="rounded px-2 py-1" :class="syncBadge(c).cls">{{ syncBadge(c).text }}</span>
+          </div>
+          <div class="text-xs text-slate-600">
+            <p :class="{ 'font-semibold text-amber-800': c.due_next || c.needs_review }">{{ inspection(c) }} · 提前 {{ c.renew_before_days }} 天</p>
+            <p class="mt-0.5">下次巡检 {{ formatDateTime(c.next_inspection) }}</p>
+          </div>
+          <div class="flex flex-wrap items-start gap-2 text-sm">
+            <button type="button" class="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white" @click="openDrawer(c)">详情</button>
+            <button type="button" class="rounded-lg border px-4 py-2" @click="openDrawer(c,'deployments')">部署</button>
+            <details class="min-w-0 flex-1 text-sm">
+              <summary class="cursor-pointer rounded-lg border py-2 text-center">更多</summary>
+              <div class="flex flex-col gap-1 py-1">
+                <button type="button" class="p-2 text-indigo-700" @click="openDrawer(c,'jobs')">签发记录</button>
+                <button type="button" class="p-2" :aria-busy="preparing" @click="prepare(c)">编辑</button>
+                <button type="button" class="p-2" :disabled="!!issuingCertId || c.status === 'issuing'" @click="handleIssueCert(c)">{{ c.status === 'pending' ? '签发' : '续期' }}</button>
+                <button type="button" class="p-2 text-rose-700" @click="requestDeleteCert(c)">删除</button>
+              </div>
+            </details>
+          </div>
+        </article>
+      </div>
+      <div class="hidden overflow-x-auto lg:block">
         <table class="min-w-full divide-y divide-slate-200 text-left text-sm">
           <thead class="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
             <tr>
               <th class="px-5 py-3.5">域名 / SAN</th>
               <th class="px-4 py-3.5">CA &amp; DNS</th>
               <th class="px-4 py-3.5">状态 &amp; 剩余有效期</th>
-              <th class="px-4 py-3.5">部署同步比</th>
+              <th class="px-4 py-3.5">指纹验证</th>
               <th class="px-5 py-3.5 text-right">操作</th>
             </tr>
           </thead>
@@ -1104,6 +956,8 @@ onUnmounted(() => {
                     {{ c.days_remaining }} 天
                   </span>
                 </div>
+                <p class="mt-1 text-[11px] text-slate-600">{{ c.inherit_renew ? '全局' : '单独' }} · 提前 {{ c.renew_before_days }} 天</p>
+                <p class="text-[11px]" :class="c.due_next || c.needs_review || frequent(c.renew_before_days, c) ? 'font-semibold text-amber-800' : 'text-slate-600'">{{ inspection(c) }}</p>
                 <div class="mt-1.5 h-1.5 w-32 overflow-hidden rounded-full bg-slate-100">
                   <div
                     class="h-full rounded-full transition-all"
@@ -1129,7 +983,7 @@ onUnmounted(() => {
                 <div class="inline-flex items-center gap-1.5">
                   <button
                     type="button"
-                    :disabled="issuingCertId === c.id"
+                    :disabled="!!issuingCertId || c.status === 'issuing'"
                     class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
                     @click="handleIssueCert(c)"
                   >
@@ -1156,7 +1010,7 @@ onUnmounted(() => {
                     aria-label="编辑证书配置"
                     class="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-700"
                     title="编辑配置"
-                    @click="openEditCert(c)"
+                    :aria-busy="preparing" @click="prepare(c)"
                   >
                     <Edit3 class="h-3.5 w-3.5" />
                   </button>
@@ -1175,6 +1029,7 @@ onUnmounted(() => {
           </tbody>
         </table>
       </div>
+      </template>
     </div>
 
     <!-- Create / Edit Certificate Modal -->
@@ -1183,9 +1038,9 @@ onUnmounted(() => {
       :title="editingCert ? '编辑证书配置' : '新建证书'"
       :subtitle="editingCert ? '修改主域名后将自动清理旧证书文件并重置签发状态' : '填写主域名并选择 CA 与 DNS 凭据，支持一键包含泛域名并立即签发'"
       max-width="xl"
-      @close="certModalOpen = false"
+      @close="!certSaving && (certModalOpen = false)"
     >
-      <form id="cert-modal-form" class="space-y-4" @submit.prevent="submitCert(false)">
+      <form novalidate id="cert-modal-form" class="space-y-4" @submit.prevent="submitCert(false)">
         <div
           v-if="caList.length === 0 || dnsList.length === 0"
           class="space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900"
@@ -1244,9 +1099,9 @@ onUnmounted(() => {
                 v-model="includeWildcard"
                 type="checkbox"
                 class="rounded border-slate-300 text-indigo-600"
-                @change="syncWildcardInSANs(includeWildcard)"
+                :disabled="!wildcard"
               />
-              同时包含泛域名 ({{ wildcardForDomain(certForm.domain) || '*.example.com' }})
+              同时包含泛域名 ({{ wildcard || '*.example.com' }})
             </label>
           </div>
           <textarea
@@ -1294,10 +1149,33 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <div v-if="certForm.domain" class="rounded-lg bg-slate-50 p-3 text-xs leading-relaxed text-slate-700">
+          <p v-if="requestNames.invalid" class="text-rose-700">{{ requestNames.invalid }}</p>
+          <p v-else class="break-all">最终送签 {{ requestNames.names.length }} 个域名 · {{ requestNames.names.join('、') }}</p>
+        </div>
         <label class="flex cursor-pointer items-center gap-2 text-sm text-slate-700">
           <input v-model="certForm.auto_renew" type="checkbox" class="rounded border-slate-300 text-indigo-600" />
-          开启每日定时自动续期（剩余有效期 ≤ {{ certForm.renew_before_days }} 天触发）
+          开启每日定时自动续期（剩余有效期 ≤ {{ threshold }} 天触发）
         </label>
+
+        <div class="space-y-1.5 text-xs text-slate-700">
+          <label class="flex cursor-pointer items-center gap-2">
+            <input v-model="certForm.inherit_renew" type="checkbox" />
+            继承全局续期阈值（提前 {{ globalDays }} 天）
+          </label>
+          <label v-if="!certForm.inherit_renew" for="cert-renew-days" class="flex flex-wrap items-center gap-2">
+            单独设置提前天数
+            <input id="cert-renew-days" v-model.number="certForm.renew_before_days" type="number"
+              min="1" max="365" step="1" class="w-20 rounded border border-slate-300 bg-white px-2 py-1.5" />
+            （1 至 365 天）
+          </label>
+          <p v-if="lifetime(editingCert) && certForm.auto_renew">
+            本张有效期约 {{ lifetime(editingCert) }} 天，按相同有效期估算约每 {{ Math.max(1, lifetime(editingCert) - threshold) }} 天签发一次。
+          </p>
+          <p v-if="certForm.auto_renew && frequent(threshold, editingCert)" role="status" class="rounded-lg bg-amber-50 p-2 text-amber-900">
+            提前天数较大，可能频繁下单并触发 CA 限流。请按实际有效期调整。
+          </p>
+        </div>
 
         <!-- Collapsible Advanced Settings -->
         <div class="rounded-xl border border-slate-200 bg-slate-50/60">
@@ -1306,7 +1184,7 @@ onUnmounted(() => {
             class="flex w-full items-center justify-between px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100/70"
             @click="certAdvancedOpen = !certAdvancedOpen"
           >
-            <span>高级设置（密钥算法 {{ certForm.key_type }} / 提前 {{ certForm.renew_before_days }} 天续期 / Zone 覆写）</span>
+            <span>高级设置（密钥算法 {{ certForm.key_type }} / Zone 覆写）</span>
             <ChevronUp v-if="certAdvancedOpen" class="h-4 w-4 text-slate-400" />
             <ChevronDown v-else class="h-4 w-4 text-slate-400" />
           </button>
@@ -1325,17 +1203,6 @@ onUnmounted(() => {
                 </select>
               </div>
               <div>
-                <label for="cert-renew-days" class="mb-1 block text-xs font-medium text-slate-700">提前续期天数</label>
-                <input
-                  id="cert-renew-days"
-                  v-model.number="certForm.renew_before_days"
-                  type="number"
-                  min="1"
-                  max="80"
-                  class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-              <div>
                 <label
                   for="cert-zone-override"
                   class="mb-1 block text-xs font-medium text-slate-700"
@@ -1351,15 +1218,6 @@ onUnmounted(() => {
                   class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs focus:border-indigo-500 focus:outline-none"
                 />
               </div>
-            </div>
-            <div
-              v-if="certForm.renew_before_days > 60"
-              class="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
-            >
-              <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-              <span>
-                多数 ACME 证书有效期为 90 天，建议提前续期天数设为 15~30 天。当前设置为 {{ certForm.renew_before_days }} 天，可能导致高频续期并触发 CA 限流。
-              </span>
             </div>
           </div>
         </div>
@@ -1398,12 +1256,12 @@ onUnmounted(() => {
     <DrawerPanel
       :open="drawerOpen"
       :title="selectedCert?.domain || '证书详情'"
-      :subtitle="selectedCert ? `${selectedCert.name} · ${selectedCert.key_type} · ${certDeployments.length} 个部署目标` : ''"
+      :subtitle="selectedCert ? `${selectedCert.name} · ${selectedCert.key_type} · ${selectedCert.deployment_total} 个启用目标` : ''"
       width-class="max-w-3xl"
       @close="closeDrawer"
     >
       <template #headerExtra>
-        <div class="flex gap-6 pt-2">
+        <div class="flex flex-wrap gap-3 pt-2 sm:gap-6">
           <button
             type="button"
             class="border-b-2 pb-2.5 text-xs font-semibold transition"
@@ -1438,13 +1296,14 @@ onUnmounted(() => {
             "
             @click="drawerTab = 'deployments'"
           >
-            部署目标 ({{ selectedCert?.deployment_total ?? certDeployments.length }})
+            部署目标
           </button>
         </div>
       </template>
 
       <div v-if="selectedCert">
         <!-- Tab 1: Basic Info & Export -->
+        <p v-if="detailError" role="alert" class="text-sm text-rose-700">{{ detailError }} <button type="button" class="underline" @click="refreshCertDetail(selectedCert.id)">重试</button></p>
         <div v-if="drawerTab === 'info'" class="space-y-6">
           <div class="rounded-xl border border-slate-200 bg-slate-50 p-4">
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1459,9 +1318,18 @@ onUnmounted(() => {
                 </span>
               </div>
               <span class="text-xs text-slate-500 tabular-nums">
-                续期阈值: 到期前 {{ selectedCert.renew_before_days }} 天 ·
+                {{ selectedCert.inherit_renew ? '继承全局' : '单独设置' }} · 提前 {{ selectedCert.renew_before_days }} 天 ·
                 {{ selectedCert.auto_renew ? '自动续期已开启' : '仅手动续期' }}
               </span>
+            </div>
+            <div class="mt-3 space-y-1 text-xs text-slate-700">
+              <p>下次巡检 {{ formatDateTime(selectedCert.next_inspection) }} · <strong>{{ inspection(selectedCert) }}</strong></p>
+              <p v-if="selectedCert.auto_renew && selectedCert.renew_at">进入续期窗口 {{ formatDateTime(selectedCert.renew_at) }}</p>
+              <p v-if="lifetime(selectedCert)">实际有效期约 {{ lifetime(selectedCert) }} 天 · 提前比例 {{ Math.round(100 * selectedCert.renew_before_days / lifetime(selectedCert)) }}%</p>
+              <p v-if="selectedCert.expected_order_at">按当前计划预计下单 {{ formatDateTime(selectedCert.expected_order_at) }}</p>
+              <RenewalWindow v-if="selectedCert.fingerprint_sha256 && !selectedCert.needs_review"
+                :key="selectedCert.id + selectedCert.fingerprint_sha256" :id="selectedCert.id" :fingerprint="selectedCert.fingerprint_sha256" />
+              <p v-if="selectedCert.needs_review" class="font-medium text-amber-800">任务曾中断，自动下单已暂停。请核对签发日志和证书指纹，确认需要后手动签发。</p>
             </div>
             <div class="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-200">
               <div
@@ -1471,11 +1339,11 @@ onUnmounted(() => {
               />
             </div>
             <div
-              v-if="selectedCert.renew_before_days > 60"
+              v-if="selectedCert.auto_renew && frequent(selectedCert.renew_before_days, selectedCert)"
               class="mt-2.5 flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800"
             >
               <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
-              <span>当前提前续期阈值为 {{ selectedCert.renew_before_days }} 天（接近 90 天完整有效期），建议调低至 15~30 天以免触发频繁续期。</span>
+              <span>当前提前续期阈值为 {{ selectedCert.renew_before_days }} 天，可能频繁下单，请核对证书有效期。</span>
             </div>
           </div>
 
@@ -1579,12 +1447,18 @@ onUnmounted(() => {
 
         <!-- Tab 2: Issuance Progress & Live Logs -->
         <div v-else-if="drawerTab === 'jobs'" class="space-y-5">
+          <p v-if="jobError" role="alert" class="text-xs text-rose-700">{{ jobError }}
+            <button type="button" class="underline" @click="loadJobs(selectedCert.id)">重新读取</button>
+          </p>
+          <p v-if="loadingJobs" role="status" class="text-xs text-slate-600">正在读取任务…</p>
+          <button v-if="moreJobs" type="button" class="text-xs text-indigo-700" :disabled="loadingJobs" @click="loadOlderJobs">加载更早任务</button>
           <div class="flex flex-wrap items-center justify-between gap-3">
-            <div class="flex items-center gap-2">
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
               <select
                 v-if="jobs.length > 0"
+                aria-label="选择签发任务"
                 :value="activeJob?.id"
-                class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700"
+                class="min-w-0 max-w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700"
                 @change="(e) => {
                   const id = Number((e.target as HTMLSelectElement).value)
                   const found = jobs.find((j) => j.id === id)
@@ -1592,7 +1466,7 @@ onUnmounted(() => {
                 }"
               >
                 <option v-for="j in jobs" :key="j.id" :value="j.id">
-                  任务 #{{ j.id }} · {{ j.trigger_type }} · {{ formatShortDate(j.started_at) }} ({{ j.status }})
+                  任务 #{{ j.id }} · {{ j.trigger_type === 'retry' ? '重试' : j.trigger_type === 'schedule' ? '巡检' : '手动' }} · {{ formatShortDate(j.started_at) }} ({{ j.status === 'success' ? '成功' : j.status === 'failed' ? '失败' : j.status === 'pending' ? '等待' : '进行中' }})
                 </option>
               </select>
               <span
@@ -1617,7 +1491,7 @@ onUnmounted(() => {
 
             <button
               type="button"
-              :disabled="issuingCertId === selectedCert.id"
+              :disabled="!!issuingCertId || selectedCert.status === 'issuing'"
               class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
               @click="handleIssueCert(selectedCert)"
             >
@@ -1667,29 +1541,31 @@ onUnmounted(() => {
                 <Terminal class="h-3.5 w-3.5 text-indigo-400" />
                 <span>签发过程实时日志</span>
               </div>
-              <span v-if="activeJob" class="font-mono text-[11px] tabular-nums">Job #{{ activeJob.id }}</span>
+              <a v-if="activeJob" :href="`/api/v1/cert-jobs/${activeJob.id}?download=1`" download class="text-xs text-indigo-200 underline">下载完整日志 #{{ activeJob.id }}</a>
             </div>
+            <p v-if="truncated" class="px-4 pt-2 text-xs text-amber-200">仅显示最近日志，最多 500 行</p>
             <pre class="custom-scrollbar max-h-80 overflow-y-auto p-4 font-mono text-xs leading-6 text-slate-200 whitespace-pre-wrap">{{ liveLogs.length > 0 ? liveLogs.join('\n') : '等待日志输出...' }}</pre>
           </div>
         </div>
 
         <!-- Tab 3: Deployments & Logs -->
         <div v-else class="space-y-4">
-          <div class="flex items-center justify-between">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <p class="text-xs text-slate-500">
-              证书签发或续期成功后将自动并发推送到以下所有已启用的目标
+              签发成功后自动推送至已启用的目标
             </p>
             <button
               type="button"
               class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
-              @click="openCreateDeployment"
+               :aria-busy="preparingDeploy" :disabled="deploymentsLoading || !!deploymentError" @click="prepareDeploy()"
             >
               <Plus class="h-3.5 w-3.5" />
               添加部署目标
             </button>
           </div>
 
-          <div v-if="deploymentsLoading && certDeployments.length === 0" class="py-8 text-center text-sm text-slate-500">
+          <p v-if="deploymentError" role="alert" class="text-sm text-rose-700">{{ deploymentError }} <button type="button" class="underline" @click="loadCertDeployments(selectedCert.id)">重试</button></p>
+          <div v-else-if="deploymentsLoading && certDeployments.length === 0" class="py-8 text-center text-sm text-slate-500">
             正在加载部署目标...
           </div>
           <div
@@ -1708,13 +1584,7 @@ onUnmounted(() => {
                 <div>
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="text-sm font-semibold text-slate-900">{{ d.name }}</span>
-                    <StatusBadge :status="d.last_status || 'pending'" />
-                    <span
-                      v-if="d.tls_verify_enabled && d.last_status === 'success' && !d.last_cert_fingerprint"
-                      class="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 ring-1 ring-amber-200"
-                    >
-                      待 TLS 生效
-                    </span>
+                    <DeploymentState :target="d" @recovered="refreshDeployment(d.certificate_id)" />
                     <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600">
                       {{ d.template }}
                     </span>
@@ -1732,7 +1602,7 @@ onUnmounted(() => {
 
                 <div class="flex flex-wrap items-center gap-1.5">
                   <button
-                    v-if="d.tls_verify_enabled && d.last_status === 'success' && !d.last_cert_fingerprint"
+                    v-if="d.sync_state === 'awaiting_verification'"
                     type="button"
                     class="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100"
                     @click="router.push({ path: '/hosts', query: { hostId: String(d.host_id), tab: 'caddy' } })"
@@ -1742,7 +1612,7 @@ onUnmounted(() => {
                   </button>
                   <button
                     type="button"
-                    :disabled="pushingDeployId === d.id"
+                    :disabled="!!pushingDeployId || d.recovery_pending || d.path_conflict || d.sync_state === 'running'"
                     class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
                     @click="handlePushDeployment(d)"
                   >
@@ -1752,7 +1622,7 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                    @click="openDeployLogs(d)"
+                    @click="logTarget = d"
                   >
                     <FileText class="h-3 w-3" />
                     日志
@@ -1761,7 +1631,7 @@ onUnmounted(() => {
                     type="button"
                     aria-label="编辑部署目标"
                     class="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50"
-                    @click="openEditDeployment(d)"
+                    :aria-busy="preparingDeploy" :disabled="d.recovery_pending" @click="prepareDeploy(d)"
                   >
                     <Edit3 class="h-3.5 w-3.5" />
                   </button>
@@ -1777,8 +1647,8 @@ onUnmounted(() => {
               </div>
 
               <div class="mt-3 space-y-1 rounded-lg bg-slate-50 p-2.5 font-mono text-[11px] text-slate-600">
-                <div>Fullchain: {{ d.fullchain_path }}</div>
-                <div>Privkey: {{ d.privkey_path }}</div>
+                <p class="break-all">证书链 · {{ d.fullchain_path }}</p>
+                <p class="break-all">私钥 · {{ d.privkey_path }}</p>
                 <div v-if="d.last_deployed_at" class="text-slate-400 tabular-nums">
                   最近推送: {{ formatDateTime(d.last_deployed_at) }}
                   <span v-if="d.last_cert_fingerprint">· FP: {{ truncateFingerprint(d.last_cert_fingerprint, 8) }}</span>
@@ -1802,7 +1672,7 @@ onUnmounted(() => {
       :title="editingDeploy ? '编辑部署目标' : '添加部署目标'"
       subtitle="选择主机后自动推导证书目录与 Caddy --force 热重载命令"
       max-width="2xl"
-      @close="deployModalOpen = false"
+      @close="!deploySaving && (deployModalOpen = false)"
     >
       <form id="deploy-modal-form" class="space-y-4" @submit.prevent="submitDeployment">
         <div class="grid gap-4 sm:grid-cols-3">
@@ -1926,7 +1796,7 @@ onUnmounted(() => {
                   <input
                     v-model="deployForm.reload_webhook_url"
                     type="url"
-                    placeholder="https://example.com/hooks/reload"
+                    :placeholder="editingDeploy?.reload_mode === 'webhook' ? '留空保留 ' + editingDeploy.reload_webhook_url : 'https://example.com/hooks/reload'"
                     class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
                   />
                 </div>
@@ -1935,7 +1805,7 @@ onUnmounted(() => {
                   <input
                     v-model="deployForm.reload_webhook_url"
                     type="url"
-                    placeholder="留空默认 http://127.0.0.1:2019/load"
+                    :placeholder="editingDeploy?.reload_mode === 'caddy_admin_api' && editingDeploy.reload_webhook_url ? '留空保留 ' + editingDeploy.reload_webhook_url : '留空默认 http://127.0.0.1:2019/load'"
                     class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
                   />
                 </div>
@@ -2006,86 +1876,7 @@ onUnmounted(() => {
       </template>
     </ModalDialog>
 
-    <!-- Deploy Logs Modal -->
-    <ModalDialog
-      :open="logsModalOpen"
-      :title="`部署推送日志 — ${logsTargetName}`"
-      max-width="4xl"
-      @close="logsModalOpen = false"
-    >
-      <div v-if="deployLogsLoading" class="flex items-center justify-center gap-2 py-10 text-sm text-slate-500">
-        <RotateCw class="h-4 w-4 animate-spin text-indigo-600" />
-        加载历史日志...
-      </div>
-      <div v-else-if="deployLogs.length === 0" class="py-10 text-center text-sm text-slate-500">
-        暂无推送日志记录
-      </div>
-      <div v-else class="space-y-4">
-        <div
-          v-for="log in deployLogs"
-          :key="log.id"
-          class="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-2">
-              <StatusBadge :status="log.status" />
-              <span class="rounded bg-white px-2 py-0.5 font-mono text-slate-600 ring-1 ring-slate-200">
-                触发: {{ log.trigger_type }}
-              </span>
-              <span v-if="log.exit_code !== null && log.exit_code !== undefined" class="font-mono text-slate-700">
-                Exit Code: {{ log.exit_code }}
-              </span>
-              <span
-                class="rounded px-2 py-0.5 font-medium"
-                :class="
-                  !logsTargetTlsEnabled
-                    ? 'bg-slate-200 text-slate-600'
-                    : log.tls_verified
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : 'bg-amber-100 text-amber-800'
-                "
-              >
-                TLS 校验: {{ !logsTargetTlsEnabled ? '未开启' : log.tls_verified ? '已通过' : '未通过' }}
-              </span>
-            </div>
-            <span class="font-mono text-[11px] text-slate-500 tabular-nums">
-              {{ formatDateTime(log.started_at) }}
-            </span>
-          </div>
-
-          <div v-if="log.tls_observed_fp" class="mt-2 font-mono text-[11px] text-slate-600 break-all">
-            TLS Observed FP: {{ log.tls_observed_fp }}
-          </div>
-          <div
-            v-if="log.error_message"
-            class="mt-2 rounded px-2.5 py-1.5 break-words"
-            :class="log.status === 'success' ? 'bg-amber-50 text-amber-800' : 'bg-rose-50 text-rose-700'"
-          >
-            {{ log.error_message }}
-          </div>
-          <div v-if="log.stdout" class="mt-2">
-            <div class="mb-1 text-[11px] font-semibold text-slate-500">STDOUT</div>
-            <pre class="custom-scrollbar max-h-36 overflow-auto rounded bg-slate-900 p-2.5 font-mono text-[11px] text-emerald-300 whitespace-pre-wrap">{{ log.stdout }}</pre>
-          </div>
-          <div v-if="log.stderr && log.stderr.trim() !== (log.error_message || '').trim()" class="mt-2">
-            <div class="mb-1 text-[11px] font-semibold text-slate-500">STDERR</div>
-            <pre
-              class="custom-scrollbar max-h-36 overflow-auto rounded bg-slate-900 p-2.5 font-mono text-[11px] whitespace-pre-wrap"
-              :class="log.status === 'success' ? 'text-slate-300' : 'text-rose-300'"
-            >{{ log.stderr }}</pre>
-          </div>
-        </div>
-      </div>
-      <template #footer>
-        <button
-          type="button"
-          class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-          @click="logsModalOpen = false"
-        >
-          关闭
-        </button>
-      </template>
-    </ModalDialog>
+    <DeploymentLogs :target="logTarget" @close="logTarget = null" />
 
     <!-- Private Key Copy Confirmation -->
     <ConfirmDialog

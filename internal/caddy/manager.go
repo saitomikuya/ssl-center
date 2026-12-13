@@ -1,6 +1,7 @@
 package caddy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -137,6 +138,14 @@ func (m *Manager) GetCaddyfile(ctx context.Context, hostID int64) (*model.Caddyf
 // SaveCaddyfile performs conflict detection, mount-aware validation, baseline snapshotting,
 // atomic/in-place write, `--force` reload, and automatic rollback + webhook alert on reload failure.
 func (m *Manager) SaveCaddyfile(ctx context.Context, hostID int64, req model.SaveCaddyfileRequest, actorIP string) (*model.CaddySaveResponse, error) {
+	unlock, err := m.db.Operations.Acquire(ctx, "host", hostID, true)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := m.db.CheckRecovery(ctx, hostID, 0); err != nil {
+		return nil, err
+	}
 	host, hostPath, containerPath, containerName, err := m.loadHostAndValidate(ctx, hostID)
 	if err != nil {
 		return nil, err
@@ -144,6 +153,15 @@ func (m *Manager) SaveCaddyfile(ctx context.Context, hostID int64, req model.Sav
 
 	var resp *model.CaddySaveResponse
 	err = model.WithTransportSession(ctx, m.transport, host, func(sCtx context.Context) error {
+		if locker, ok := m.transport.(interface {
+			LockCaddyfile(context.Context, *model.Host, string) (func(), error)
+		}); ok {
+			release, err := locker.LockCaddyfile(sCtx, host, hostPath)
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
 		remoteBytes, hadLive, rErr := m.readLiveOptional(sCtx, host, hostPath)
 		if rErr != nil {
 			return fmt.Errorf("read live caddyfile %s: %w", hostPath, rErr)
@@ -154,7 +172,7 @@ func (m *Manager) SaveCaddyfile(ctx context.Context, hostID int64, req model.Sav
 			remoteSHA = sha256Hex(remoteBytes)
 		}
 
-		if !req.Force && hadLive && req.ExpectedSHA256 != remoteSHA {
+		if (req.ExpectedPath != "" && req.ExpectedPath != hostPath) || (!req.Force && req.ExpectedSHA256 != remoteSHA) {
 			return &ConflictError{
 				Details: model.CaddyConflictDetails{
 					ExpectedSHA256: req.ExpectedSHA256,
@@ -246,6 +264,14 @@ func (m *Manager) Validate(ctx context.Context, hostID int64, content string) (*
 
 // ReloadOnly runs `docker exec '<container>' caddy reload --config '<container_caddyfile>' --force`.
 func (m *Manager) ReloadOnly(ctx context.Context, hostID int64, actorIP string) (*model.CaddySaveResponse, error) {
+	unlock, err := m.db.Operations.Acquire(ctx, "host", hostID, true)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := m.db.CheckRecovery(ctx, hostID, 0); err != nil {
+		return nil, err
+	}
 	host, _, containerPath, containerName, err := m.loadHostAndValidate(ctx, hostID)
 	if err != nil {
 		return nil, err
@@ -286,11 +312,11 @@ func (m *Manager) ReloadOnly(ctx context.Context, hostID int64, actorIP string) 
 }
 
 // Snapshots lists historical Caddyfile snapshots for hostID.
-func (m *Manager) Snapshots(ctx context.Context, hostID int64, limit int) ([]model.CaddySnapshotDTO, error) {
+func (m *Manager) Snapshots(ctx context.Context, hostID int64, limit int, options ...int64) ([]model.CaddySnapshotDTO, error) {
 	if _, err := m.db.GetHost(ctx, hostID); err != nil {
 		return nil, err
 	}
-	snaps, err := m.db.ListCaddySnapshotsByHost(ctx, hostID, limit)
+	snaps, err := m.db.ListCaddySnapshotsByHost(ctx, hostID, limit, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +359,7 @@ func (m *Manager) SnapshotDiff(ctx context.Context, hostID, snapID int64) (*mode
 	)
 
 	return &model.CaddyDiffResponse{
-		SnapshotID:      snap.ID,
+		HostPath: hostPath, SnapshotID: snap.ID,
 		Version:         snap.Version,
 		SnapshotSHA256:  snap.SHA256,
 		CurrentSHA256:   currentSHA,
@@ -344,7 +370,15 @@ func (m *Manager) SnapshotDiff(ctx context.Context, hostID, snapID int64) (*mode
 }
 
 // Rollback restores a historical snapshot, validates it, writes it safely, and reloads Caddy.
-func (m *Manager) Rollback(ctx context.Context, hostID, snapID int64, actorIP string) (*model.CaddySaveResponse, error) {
+func (m *Manager) Rollback(ctx context.Context, hostID, snapID int64, actorIP string, expected ...string) (*model.CaddySaveResponse, error) {
+	unlock, err := m.db.Operations.Acquire(ctx, "host", hostID, true)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := m.db.CheckRecovery(ctx, hostID, 0); err != nil {
+		return nil, err
+	}
 	host, hostPath, containerPath, containerName, err := m.loadHostAndValidate(ctx, hostID)
 	if err != nil {
 		return nil, err
@@ -359,6 +393,15 @@ func (m *Manager) Rollback(ctx context.Context, hostID, snapID int64, actorIP st
 
 	var resp *model.CaddySaveResponse
 	err = model.WithTransportSession(ctx, m.transport, host, func(sCtx context.Context) error {
+		if locker, ok := m.transport.(interface {
+			LockCaddyfile(context.Context, *model.Host, string) (func(), error)
+		}); ok {
+			release, err := locker.LockCaddyfile(sCtx, host, hostPath)
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
 		remoteBytes, hadLive, rErr := m.readLiveOptional(sCtx, host, hostPath)
 		if rErr != nil {
 			return fmt.Errorf("read live caddyfile %s: %w", hostPath, rErr)
@@ -368,6 +411,9 @@ func (m *Manager) Rollback(ctx context.Context, hostID, snapID int64, actorIP st
 			remoteSHA = sha256Hex(remoteBytes)
 		}
 
+		if len(expected) > 0 && (expected[0] != remoteSHA || (len(expected) > 1 && expected[1] != "" && expected[1] != hostPath)) {
+			return &ConflictError{Details: model.CaddyConflictDetails{ExpectedSHA256: expected[0], RemoteSHA256: remoteSHA, RemoteContent: string(remoteBytes)}}
+		}
 		mountType := m.detectMountType(sCtx, host, containerName, containerPath)
 		summary := fmt.Sprintf("Rollback to v%d", snap.Version)
 
@@ -460,121 +506,126 @@ func (m *Manager) validateAndPublish(
 	if _, err := m.runValidate(ctx, host, hostPath, containerPath, containerName, mountType, newContent); err != nil {
 		return nil, err
 	}
-
-	// Ensure pre-write live content is captured as a baseline snapshot if missing or drifted.
+	// All SSL Center mutations on this host take the same lock. Check again
+	// after validation and immediately before writing for external editors.
+	recheck := func() error {
+		b, exists, err := m.readLiveOptional(ctx, host, hostPath)
+		if err != nil {
+			return err
+		}
+		sha := ""
+		if exists {
+			sha = sha256Hex(b)
+		}
+		if exists != hadLive || sha != remoteSHA {
+			return &ConflictError{Details: model.CaddyConflictDetails{ExpectedSHA256: remoteSHA, RemoteSHA256: sha, RemoteContent: string(b)}}
+		}
+		return nil
+	}
+	if err := recheck(); err != nil {
+		return nil, err
+	}
 	if hadLive {
-		existing, err := m.db.ListCaddySnapshotsByHost(ctx, host.ID, 1)
-		if err == nil && (len(existing) == 0 || existing[0].SHA256 != remoteSHA) {
-			_, _ = m.db.CreateCaddySnapshot(ctx, &model.CaddySnapshot{
-				HostID:       host.ID,
-				Content:      string(remoteBytes),
-				SHA256:       remoteSHA,
-				Action:       model.CaddyActionBaseline,
-				Summary:      "Pre-edit baseline",
-				ReloadOK:     true,
-				ReloadOutput: "",
-			})
+		previous, err := m.db.ListCaddySnapshotsByHost(ctx, host.ID, 1)
+		if err != nil {
+			return nil, fmt.Errorf("read baseline: %w", err)
 		}
-	}
-
-	newBytes := []byte(newContent)
-	newSHA := sha256Hex(newBytes)
-
-	if err := m.writeCaddyfile(ctx, host, hostPath, mountType, newBytes); err != nil {
-		return nil, fmt.Errorf("write caddyfile %s: %w", hostPath, err)
-	}
-
-	reloadCmd := model.DefaultCaddyReloadCmd(containerName, containerPath)
-	reloadRes, reloadErr := m.transport.Exec(ctx, host, reloadCmd)
-	reloadOutput := m.redact(formatExecOutput(reloadRes, reloadErr))
-	reloadOK := reloadErr == nil && reloadRes != nil && reloadRes.ExitCode == 0
-
-	if !reloadOK {
-		// Automatic rollback to previous content + reload old config.
-		var rbErr error
-		if hadLive {
-			rbErr = m.writeCaddyfile(ctx, host, hostPath, mountType, remoteBytes)
-		} else {
-			rbErr = m.transport.RemoveFile(ctx, host, hostPath)
-		}
-		if rbErr != nil {
-			reloadOutput = strings.TrimSpace(reloadOutput + "\nrollback write error: " + m.redact(rbErr.Error()))
-		} else {
-			rbRes, rbExecErr := m.transport.Exec(ctx, host, reloadCmd)
-			if rbExecErr != nil || rbRes == nil || rbRes.ExitCode != 0 {
-				reloadOutput = strings.TrimSpace(reloadOutput + "\nrollback reload output: " + m.redact(formatExecOutput(rbRes, rbExecErr)))
+		if len(previous) == 0 || previous[0].SHA256 != remoteSHA || !previous[0].ReloadOK {
+			if _, err := m.db.CreateCaddySnapshot(ctx, &model.CaddySnapshot{HostID: host.ID, Content: string(remoteBytes), SHA256: remoteSHA, Action: model.CaddyActionBaseline, Summary: "发布前原文件", ReloadOK: true, PublishState: "baseline"}); err != nil {
+				return nil, fmt.Errorf("save baseline: %w", err)
 			}
 		}
-
-		snap := &model.CaddySnapshot{
-			HostID:       host.ID,
-			Content:      newContent,
-			SHA256:       newSHA,
-			Action:       action,
-			Summary:      summary,
-			ReloadOK:     false,
-			ReloadOutput: reloadOutput,
-		}
-		if _, err := m.db.CreateCaddySnapshot(ctx, snap); err != nil {
-			return nil, fmt.Errorf("record failed snapshot: %w", err)
-		}
-
-		m.emitReloadFailed(ctx, host, reloadOutput, rbErr == nil)
-		_, _ = m.db.CreateAuditEvent(ctx, &model.AuditEvent{
-			EventType:  "caddy.reload_failed",
-			Level:      model.AuditLevelError,
-			TargetType: "host",
-			TargetID:   &host.ID,
-			TargetName: host.Name,
-			Message:    fmt.Sprintf("Caddy reload failed and rolled back (%s)", summary),
-			ActorIP:    actorIP,
-		})
-
-		dto := snapshotToDTO(snap)
-		return &model.CaddySaveResponse{
-			SHA256:     remoteSHA,
-			ReloadOK:   false,
-			Output:     reloadOutput,
-			RolledBack: rbErr == nil,
-			Snapshot:   &dto,
-		}, nil
 	}
-
-	snap := &model.CaddySnapshot{
-		HostID:       host.ID,
-		Content:      newContent,
-		SHA256:       newSHA,
-		Action:       action,
-		Summary:      summary,
-		ReloadOK:     true,
-		ReloadOutput: reloadOutput,
-	}
+	newBytes := []byte(newContent)
+	newSHA := sha256Hex(newBytes)
+	snap := &model.CaddySnapshot{HostID: host.ID, Content: newContent, SHA256: newSHA, Action: action, Summary: summary, PublishState: "publishing"}
 	if _, err := m.db.CreateCaddySnapshot(ctx, snap); err != nil {
-		return nil, fmt.Errorf("record caddy snapshot: %w", err)
+		return nil, fmt.Errorf("prepare publish: %w", err)
+	}
+	if err := recheck(); err != nil {
+		snap.PublishState = "conflict"
+		_ = m.db.FinishSnapshot(context.WithoutCancel(ctx), snap)
+		return nil, err
+	}
+	// Once the write begins, a disconnected client cannot interrupt rollback.
+	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+	defer cancel()
+	resp := &model.CaddySaveResponse{}
+	reloadCmd := model.DefaultCaddyReloadCmd(containerName, containerPath)
+	writeErr := m.writeCaddyfile(commit, host, hostPath, mountType, newBytes)
+	if writeErr == nil {
+		current, err := m.transport.ReadFile(commit, host, hostPath)
+		if err != nil || sha256Hex(current) != newSHA {
+			writeErr = errors.New("写入后内容校验失败")
+		}
+	}
+	resp.WriteOK = writeErr == nil
+	if writeErr == nil {
+		res, err := m.transport.Exec(commit, host, reloadCmd)
+		resp.Output = m.redact(formatExecOutput(res, err))
+		resp.ReloadOK = err == nil && res != nil && res.ExitCode == 0
+	} else {
+		resp.Output = m.redact(writeErr.Error())
 	}
 
-	evtType := "caddy.published"
-	if action == model.CaddyActionRollback {
-		evtType = "caddy.rolled_back"
+	final, finish := context.WithTimeout(context.Background(), 90*time.Second)
+	defer finish()
+	event, level, message := "caddy.published", model.AuditLevelInfo, fmt.Sprintf("%s (v%d)", summary, snap.Version)
+	if resp.ReloadOK {
+		resp.SHA256 = newSHA
+		snap.PublishState = "active"
+		if action == model.CaddyActionRollback {
+			event = "caddy.rolled_back"
+		}
+	} else {
+		event, level = "caddy.reload_failed", model.AuditLevelError
+		message = "发布失败，运行状态待核实"
+		snap.PublishState = "unknown"
+		current, exists, rbErr := m.readLiveOptional(final, host, hostPath)
+		if rbErr == nil {
+			switch {
+			case exists == hadLive && bytes.Equal(current, remoteBytes):
+			case exists && sha256Hex(current) != newSHA && !(writeErr != nil && mountType == MountTypeFile && bytes.HasPrefix(newBytes, current)):
+				rbErr = errors.New("检测到其他版本，未覆盖外部修改")
+			case hadLive:
+				rbErr = m.writeCaddyfile(final, host, hostPath, mountType, remoteBytes)
+			case exists:
+				rbErr = m.transport.RemoveFile(final, host, hostPath)
+			}
+		}
+		if rbErr == nil {
+			b, ok, err := m.readLiveOptional(final, host, hostPath)
+			if err != nil || ok != hadLive || !bytes.Equal(b, remoteBytes) {
+				rbErr = errors.New("原文件恢复校验失败")
+			}
+		}
+		resp.RestoreOK = rbErr == nil
+		if rbErr != nil {
+			resp.Output += "\n恢复失败：" + m.redact(rbErr.Error())
+		} else if hadLive {
+			resp.SHA256 = remoteSHA
+			rb, err := m.transport.Exec(final, host, reloadCmd)
+			resp.RollbackReloadOK = err == nil && rb != nil && rb.ExitCode == 0
+			if resp.RollbackReloadOK {
+				resp.RolledBack = true
+				message = "发布失败，已恢复并重新加载原版本"
+				snap.PublishState = "rolled_back"
+			} else {
+				resp.Output += "\n旧配置重载失败：" + m.redact(formatExecOutput(rb, err))
+			}
+		}
+		resp.Output = strings.TrimSpace(resp.Output + "\n" + message)
+		m.emitReloadFailed(final, host, resp.Output, resp.RolledBack)
 	}
-	_, _ = m.db.CreateAuditEvent(ctx, &model.AuditEvent{
-		EventType:  evtType,
-		Level:      model.AuditLevelInfo,
-		TargetType: "host",
-		TargetID:   &host.ID,
-		TargetName: host.Name,
-		Message:    fmt.Sprintf("%s (v%d)", summary, snap.Version),
-		ActorIP:    actorIP,
-	})
-
+	snap.ReloadOK, snap.ReloadOutput = resp.ReloadOK, resp.Output
+	if err := m.db.FinishSnapshot(final, snap); err != nil {
+		return nil, fmt.Errorf("发布结果未写入，请核实运行状态: %w", err)
+	}
+	_, _ = m.db.CreateAuditEvent(final, &model.AuditEvent{EventType: event, Level: level, TargetType: "host", TargetID: &host.ID, TargetName: host.Name, Message: message, ActorIP: actorIP})
 	dto := snapshotToDTO(snap)
-	return &model.CaddySaveResponse{
-		SHA256:     newSHA,
-		ReloadOK:   true,
-		Output:     reloadOutput,
-		RolledBack: false,
-		Snapshot:   &dto,
-	}, nil
+	dto.Content = ""
+	resp.Snapshot = &dto
+	return resp, nil
 }
 
 func (m *Manager) writeCaddyfile(ctx context.Context, host *model.Host, hostPath, mountType string, data []byte) error {
@@ -867,7 +918,7 @@ func randomHex(nBytes int) string {
 
 func snapshotToDTO(s *model.CaddySnapshot) model.CaddySnapshotDTO {
 	return model.CaddySnapshotDTO{
-		ID:           s.ID,
+		ID: s.ID, PublishState: s.PublishState,
 		HostID:       s.HostID,
 		Version:      s.Version,
 		Content:      s.Content,
@@ -921,8 +972,27 @@ func splitLines(s string) []string {
 func lcsDiff(a, b []string) []diffOp {
 	n := len(a)
 	m := len(b)
-	// Bound DP table for extremely large files by falling back to simple replacement.
-	if n*m > 250000 {
+	// Trim identical boundaries before allocating the bounded LCS table.
+	// A single insertion near the top must not mark a long suffix as changed.
+	start, end := 0, 0
+	for start < n && start < m && a[start] == b[start] {
+		start++
+	}
+	for end < n-start && end < m-start && a[n-end-1] == b[m-end-1] {
+		end++
+	}
+	if start+end > 0 {
+		ops := make([]diffOp, 0, max(n, m))
+		for _, line := range a[:start] {
+			ops = append(ops, diffOp{kind: ' ', line: line})
+		}
+		ops = append(ops, lcsDiff(a[start:n-end], b[start:m-end])...)
+		for _, line := range a[n-end:] {
+			ops = append(ops, diffOp{kind: ' ', line: line})
+		}
+		return ops
+	}
+	if n == 0 || m == 0 || n > 250000/m {
 		ops := make([]diffOp, 0, n+m)
 		for _, line := range a {
 			ops = append(ops, diffOp{kind: '-', line: line})

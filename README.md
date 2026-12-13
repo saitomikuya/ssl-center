@@ -25,21 +25,23 @@
   - 添加证书时按最长后缀自动匹配对应 Zone（支持手动覆写），写入 `_acme-challenge` TXT 后等待权威/递归传播并在完成后精确清理，Zone 级互斥锁保护同根域与泛域名并发签发。
 
 ### 3. 状态驱动自动续期与 6 阶段实时观测
-- **智能续期调度**：每日定时巡检（默认 `03:00`），仅续期「尚未签发」或「剩余有效期 ≤ 提前续期天数（默认 30 天）」的证书；支持 `EC256` / `EC384` / `RSA2048` 密钥算法。
-- **退避重试与实时进度**：签发失败按 `15m → 1h → 6h` 自动退避重试（3 次上限后触发告警）；6 阶段签发进度（`create_order → write_dns_txt → wait_propagation → ca_validate → save_cert → trigger_deploy`）通过 SSE 实时推送并支持断线自动降级轮询。
+- 新证书默认继承全局提前天数，可按证书单独设置。已有设置保持不变。每日巡检默认在服务时区 03:00 运行，按剩余有效期决定是否下单。证书详情会显示生效来源、下一次巡检、预计下单时间及高频签发提醒。
+- 支持按需查询 CA 建议续期窗口（ARI）。仅在点击查询时向对应 CA 读取建议，未提供窗口或网络异常时仍按本地策略执行。支持 `EC256`、`EC384` 和 `RSA2048`。
+- 自动签发失败后按 15 分钟、1 小时、6 小时退避重试。订单结果不明确时暂停自动下单并提示核对。日志通过 SSE 推送，断线按字节位置补齐，完整记录可单独下载。
 
 ### 4. 纯推送部署引擎与 TLS 指纹校验
-- **无客户端架构**：无需在目标节点运行常驻 Agent，通过 **SSH/SFTP 原子写入**（同目录临时文件 → 权限设置 → `PosixRename`）或 **内置本机（Local）模式**主动推送 `fullchain.pem` / `privkey.pem`。
-- **深度适配 Caddy Docker**：支持 `caddy_docker` / `local_dir` / `custom_ssh` 部署模板，默认执行 `caddy reload --config ... --force`，推送后可发起轻量 TLS 握手校验叶证书 SHA-256 指纹是否真正生效。
+- 支持 SSH/SFTP 与本机目录推送，模板包括 `caddy_docker`、`local_dir` 和 `custom_ssh`。新部署默认目录带证书 ID。证书链、私钥和签发者文件的目标路径在同一主机上不能重复。
+- 推送前核对证书指纹与私钥匹配，整套暂存、逐文件替换并复核。固定路径的多文件替换存在短暂窗口，故障时优先恢复旧件。无法恢复时会阻止后续推送，管理员可在目标上核对并恢复。
+- 支持 Caddy Docker 强制重载与 Admin API 配置重载。只有启用校验且实际 TLS 叶证书指纹匹配当前版本的目标计入已验证数量。
 
 ### 5. 远程 Caddyfile 在线工作台
 - **在线编辑与冲突防护**：集成 CodeMirror 6 编辑器、一键插入已部署证书 `tls` 片段、`409` 外部修改冲突 Diff 提示、`caddy fmt` 格式化与 `caddy validate` 预校验阻断。
-- **安全写入与自动回滚**：通过 `docker inspect` 自动探测目录挂载（原子替换）或单文件 bind mount（容器 `/tmp` 预校验 + 原位覆写保留宿主机 inode）；重载失败自动回滚，并保留历史快照对比回滚与容器日志查看。
+- **安全写入与自动回滚**：通过 `docker inspect` 自动探测目录挂载（原子替换）或单文件 bind mount（容器 `/tmp` 预校验 + 原位覆写保留宿主机 inode）；重载失败会尝试恢复旧文件并重新加载，界面分别显示恢复与加载结果。支持对比历史快照和查看容器日志。
 
 ### 6. 安全架构、Webhook 告警与一键备份恢复
-- **凭据加密与脱敏**：主密钥持久化于 `<DATA_DIR>/master.key`（`0600`），所有敏感字段使用 **AES-256-GCM** 加密落盘；动态 `SecretRedactor` 全局脱敏日志与输出，API 永不回显明文密钥。
-- **认证与防爆破**：单管理员密码认证（Argon2id + 按来源 IP 登录限流 + `HttpOnly` Session Cookie + `X-CSRF-Token` 校验）。
-- **可观测与灾备**：支持 5 类通用 Webhook 事件（HMAC-SHA256 签名 + 3 次重试）、日志定时/手动清理，以及一键 `.tar.gz` 完整备份（含一致性 DB 快照、`master.key`、`certs/` 与 SHA-256 `manifest.json`）与原子校验恢复。
+- 使用 `<DATA_DIR>/master.key` 加密数据库中的 CA、DNS、SSH 凭据、Webhook 地址、配置快照和部署恢复记录。签发后的 PEM 文件仍需由管理员保护。导出私钥、证书包和备份均带有审计记录。
+- 支持 5 类 Webhook 事件。后台投递、告警和存储用量可在系统设置中查看。
+- 完整备份支持口令加密的 `.tar.gz.age` 和旧版 `.tar.gz`。备份包含解密所需的主密钥，建议使用独立强口令加密并离线保存。
 
 ---
 
@@ -62,45 +64,16 @@ flowchart LR
 
 ### 一、使用 Docker Compose（推荐）
 
-准备工作目录并创建 `docker-compose.yml`（也可直接使用仓库根目录的 [docker-compose.yml](docker-compose.yml)）：
-
-```yaml
-services:
-  ssl-center:
-    image: saitomikuya/ssl-center:latest
-    # 备选 GHCR 镜像：ghcr.io/saitomikuya/ssl-center:latest
-    container_name: ssl-center
-    restart: unless-stopped
-    stop_grace_period: 20s
-    ports:
-      # 如前置 Caddy/Nginx 反向代理，建议改为 "127.0.0.1:8080:8080"
-      - "8080:8080"
-    environment:
-      TZ: Asia/Shanghai
-      DATA_DIR: /data
-      LISTEN_ADDR: ":8080"
-      # 首次启动可预设管理员密码；留空则自动生成 16 位随机密码并输出到容器日志
-      # INIT_PASSWORD: "ChangeMeStrongPass123!"
-      # INIT_FORCE_CHANGE: "false"
-      # 反向代理 HTTPS 终止时建议开启 TRUST_PROXY: "true"
-      # COOKIE_SECURE: "auto"
-      # TRUST_PROXY: "false"
-      # LOG_LEVEL: "info"
-    volumes:
-      - ./data:/data
-      # 如需使用内置 Local 主机模式管理同宿主机 Caddy 容器，请取消下方注释，
-      # 并将宿主机实际的 Caddyfile 所在目录与证书目录以相同路径挂载进容器（读写，否则会提示 file does not exist）：
-      # - /var/run/docker.sock:/var/run/docker.sock
-      # - /opt/caddy:/opt/caddy
-      # - /opt/caddy/certs:/opt/caddy/certs
-```
-
-启动服务并查看首次生成的管理员初始密码：
+使用仓库的 [docker-compose.yml](docker-compose.yml)。默认仅监听宿主机回环地址，使用 SSH 管理远端主机不需挂载 Docker Socket。已有实例升级前先看[升级与回退](docs/OPERATIONS.md)。
 
 ```bash
+docker compose pull
 docker compose up -d
 docker compose logs ssl-center | grep "Initial admin password"
+curl -fsS http://127.0.0.1:8080/api/v1/ready
 ```
+
+首次启动时请在本机查看初始密码并及时修改。`/api/v1/health` 用于存活检查，`/api/v1/ready` 用于检查实例是否可提供服务，维护中返回 503。
 
 ### 二、使用 Docker CLI
 
@@ -108,9 +81,9 @@ docker compose logs ssl-center | grep "Initial admin password"
 docker run -d \
   --name ssl-center \
   --restart unless-stopped \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -e TZ=Asia/Shanghai \
-  -v $(pwd)/data:/data \
+  -v "$(pwd)/data:/data" \
   saitomikuya/ssl-center:latest
 
 docker logs ssl-center | grep "Initial admin password"
@@ -118,9 +91,9 @@ docker logs ssl-center | grep "Initial admin password"
 
 ### 三、反向代理配置示例
 
-当面板通过 HTTPS 反向代理对外提供服务时，建议在环境变量中设置 `TRUST_PROXY=true`（`COOKIE_SECURE` 保持默认的 `auto` 即可随 `X-Forwarded-Proto` 自动切换 `Secure` Cookie）：
+只通过 HTTPS 使用时建议设置 `COOKIE_SECURE=true`。需要记录访客 IP 时启用 `TRUST_PROXY=true`，再用 `TRUSTED_PROXY_CIDRS` 指定服务实际看到的代理源地址。示例假设代理直接运行在同一台宿主机上。容器网络的方案见[独立网络示例](docs/OPERATIONS.md#独立网络示例)。
 
-**Caddy：**
+**Caddy**
 
 ```caddyfile
 ssl.example.com {
@@ -128,12 +101,15 @@ ssl.example.com {
 }
 ```
 
-**Nginx（注意关闭缓冲以保证 SSE 签发实时流正常推送）：**
+**Nginx**
+
+以下片段需补齐站点证书配置。请根据备份大小调整代理上传限制。
 
 ```nginx
 server {
     listen 443 ssl http2;
     server_name ssl.example.com;
+    client_max_body_size 514m;
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -152,7 +128,7 @@ server {
 
 ## 首次部署测试流程（Quickstart）
 
-1. **登录与改密**：访问 `http://<服务器IP>:8080`，使用容器日志输出的初始密码（或 `INIT_PASSWORD`）登录，按提示修改为强密码。
+1. **登录与改密**：本机访问 `http://127.0.0.1:8080`，远程访问请使用已配置的 HTTPS 域名或 SSH 端口转发，使用容器日志输出的初始密码（或 `INIT_PASSWORD`）登录，按提示修改为强密码。
 2. **添加 CA 与 DNS 凭据**：进入「凭据管理」添加 Let's Encrypt（推荐先用 Staging 测试）或 GTS 账户，再添加 Cloudflare / 华为云 DNS 凭据并点击「测试凭据」确认可见 Zone 列表。
 3. **添加主机与 Caddy 档案**：进入「主机管理」添加目标 SSH 主机（或配置内置 `Local` 主机），填写 Caddy 容器名、宿主机配置路径与容器内挂载路径，点击测试连接验证 SSH/Docker 连通性。
 4. **签发证书**：进入「证书管理」新建证书（主域名 + 可选 SAN + 密钥算法），点击「立即签发」即可在抽屉中通过 SSE 实时观察 6 阶段执行日志。
@@ -171,6 +147,7 @@ server {
 | `INIT_FORCE_CHANGE` | `false` | 当设置 `INIT_PASSWORD` 时，是否仍要求首次登录强制改密 |
 | `COOKIE_SECURE` | `auto` | Session Cookie `Secure` 策略：`auto` / `true` / `false` |
 | `TRUST_PROXY` | `false` | 是否信任反代 `X-Forwarded-For` / `X-Real-IP` 解析客户端 IP |
+| `TRUSTED_PROXY_CIDRS` | 空 | 限制可传递客户端 IP 和协议的直连代理，逗号分隔，如 `172.24.0.2/32`。留空保留原有行为 |
 | `LOG_LEVEL` | `info` | 日志级别：`debug` / `info` / `warn` / `error` |
 | `TZ` | `Asia/Shanghai` | 时区（用于每日定时巡检时间 `inspect_time` 计算） |
 
@@ -178,7 +155,7 @@ server {
 
 ## Webhook 告警事件
 
-系统支持配置通用 Webhook（支持自定义 Header 与 `HMAC-SHA256` 签名，失败自动重试 3 次），覆盖以下 5 类核心事件：
+支持自定义 Header 与 HMAC-SHA256 签名。后台队列对网络错误、429 和 5xx 最多尝试 3 次。接收端应按事件 ID 去重。手动测试可直接检查当前端点。恢复备份后，旧队列不会自动重发。
 
 | 事件名 | 触发时机 | 默认启用 |
 | --- | --- | --- |
@@ -186,7 +163,7 @@ server {
 | `cert.expiring_soon` | 巡检发现证书临近过期且尚未恢复 | 是 |
 | `deploy.failed` | 证书推送、重载或 TLS 校验失败 | 是 |
 | `caddy.reload_failed` | Caddy 工作台发布重载失败 | 是 |
-| `cert.deployed` | 证书成功推送并完成部署 | 否（按需勾选） |
+| `cert.deployed` | 文件推送完成，需结合事件中的 TLS 校验结果判断是否生效 | 否（按需勾选） |
 
 ---
 
@@ -201,9 +178,7 @@ server {
    - 部署模板默认使用 `docker exec '<container>' caddy reload --config '<path>' --force`，确保仅更新证书文件而 `Caddyfile` 文本未变时也能强制加载新证书。
    - Caddy 管理面板会通过 `docker inspect` 自动识别配置挂载类型：目录挂载走同目录临时文件校验 + `PosixRename` 原子替换；单文件 bind mount 自动走容器 `/tmp` 预校验 + 原位覆写以保留宿主机文件 inode。
    - 若在 Docker 中运行 `ssl-center` 并使用内置 `Local` 主机模式管理同宿主机 Caddy 容器，由于 `Local` 模式是在 `ssl-center` 容器自身文件系统内直接读写路径，除 `/var/run/docker.sock` 外，还必须将宿主机实际的 `Caddyfile` 所在目录和证书目录按**相同路径（读写）**挂载进 `ssl-center` 容器，否则拉取配置会提示 `file does not exist`；若不希望挂载宿主机目录与 Docker Socket，也可新建 SSH 主机来管理本机。
-4. **备份与恢复**：
-   - 导出备份包含 `app.db`（`VACUUM INTO` 一致性快照并清除活跃 `sessions`）、`master.key`、`certs/` 与 `manifest.json`（SHA-256 清单）。
-   - 恢复前会自动校验归档路径安全（防 Tar-Slip 与软链接）、SHA-256 完整性、SQLite `integrity_check` 与主密钥试解密，并在全局维护锁保护下备份旧数据至 `<DATA_DIR>/pre_restore_<ts>/` 后原子切换。恢复完成后请使用备份库中的管理员密码重新登录。
+4. **备份与恢复**请先阅读[操作手册](docs/OPERATIONS.md)。恢复会替换数据库、主密钥和证书文件并让原会话失效。恢复后请使用备份中的管理员密码重新登录，逐一核对外部主机地址和部署路径。
 
 ---
 
@@ -216,21 +191,16 @@ server {
 ### 构建与测试
 
 ```bash
-# 1. 安装前端依赖、类型检查并构建至 internal/web/dist/
-make web
+# 在同一次 make 中构建嵌入式前端、执行静态检查和竞态测试并编译
+make vet test build
 
-# 2. 运行静态检查与竞态测试
-make vet
-make test
-
-# 3. 编译单二进制（零 CGO）
-make build
-
-# 4. 启动服务（开发时可指定临时 DATA_DIR 与端口）
+# 启动服务（开发时可指定临时 DATA_DIR 与端口）
 DATA_DIR=./data LISTEN_ADDR=127.0.0.1:8080 ./bin/ssl-center
 ```
 
-也可直接构建本地 Docker 镜像：`make docker` 或 `make docker-buildx`。
+本地镜像可用 `make docker` 或 `make docker-buildx` 构建。`make release-test` 另需 Python 3、Docker 和 Chrome 或 Playwright Chromium，使用临时数据跑浏览器交互、镜像构建上下文、首次启动、加密备份与数据卷重启测试。
+
+GitHub Actions 在原有 `go test -race` 步骤自动运行 `scripts` 下的发布前测试，随后构建并推送双架构镜像。发布后可按[发布核验步骤](docs/OPERATIONS.md#发布核验)核对提交和镜像。
 
 ---
 

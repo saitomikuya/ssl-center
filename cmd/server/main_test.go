@@ -193,7 +193,33 @@ func TestGracefulShutdownWithOpenSSEStream(t *testing.T) {
 		TZ:              "UTC",
 	}
 
-	// Seed a running cert_jobs row before starting run(...)
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- run(runCtx, runCfg)
+	}()
+
+	apiClient := &http.Client{Timeout: 2 * time.Second}
+	defer cancelRun()
+	var healthy bool
+	for i := 0; i < 40; i++ {
+		resp, err := apiClient.Get("http://" + addr + "/api/v1/health")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				healthy = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !healthy {
+		cancelRun()
+		<-runDone
+		t.Fatal("server did not become healthy")
+	}
+
+	// Seed a running cert_jobs row after startup recovery so the stream remains open
 	seedCtx := context.Background()
 	seedDB, err := db.Open(runCfg.DBPath())
 	if err != nil {
@@ -247,31 +273,6 @@ func TestGracefulShutdownWithOpenSSEStream(t *testing.T) {
 	}
 	if err := seedDB.Close(); err != nil {
 		t.Fatalf("close seed db: %v", err)
-	}
-
-	runCtx, cancelRun := context.WithCancel(context.Background())
-	runDone := make(chan error, 1)
-	go func() {
-		runDone <- run(runCtx, runCfg)
-	}()
-
-	apiClient := &http.Client{Timeout: 2 * time.Second}
-	var healthy bool
-	for i := 0; i < 40; i++ {
-		resp, err := apiClient.Get("http://" + addr + "/api/v1/health")
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				healthy = true
-				break
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !healthy {
-		cancelRun()
-		<-runDone
-		t.Fatal("server did not become healthy")
 	}
 
 	loginResp, err := apiClient.Post(
@@ -362,5 +363,56 @@ func TestGracefulShutdownWithOpenSSEStream(t *testing.T) {
 	}
 	if !strings.Contains(logs, "ssl-center shutdown complete") {
 		t.Fatalf("expected shutdown complete log, got:\n%s", logs)
+	}
+}
+
+func TestMissingKeyKeepsExistingDatabase(t *testing.T) {
+	cfg := &config.Config{DataDir: t.TempDir()}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if _, err := initApp(context.Background(), cfg); err == nil {
+		t.Fatal("silently regenerated master key")
+	}
+	if _, err := os.Stat(cfg.MasterKeyPath()); !os.IsNotExist(err) {
+		t.Fatal("unexpected new key")
+	}
+}
+
+func TestPartialMountAndWrongKeyFailBeforeCleanup(t *testing.T) {
+	cfg := &config.Config{DataDir: t.TempDir(), TZ: "UTC", InitPassword: "Synthetic-password-123"}
+	if err := os.MkdirAll(cfg.CertDir(1), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfg.CertDir(1), "privkey.pem")
+	if err := os.WriteFile(path, []byte("sample"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := initApp(t.Context(), cfg); err == nil {
+		t.Fatal("missing database was initialized over existing certs")
+	}
+	if _, err := os.Stat(cfg.DBPath()); !os.IsNotExist(err) {
+		t.Fatal("unexpected database")
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateDNSCredential(t.Context(), &model.DNSCredential{Name: "fixture", Provider: "cloudflare", ConfigEnc: "invalid"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.MasterKeyPath(), make([]byte, 32), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := initApp(t.Context(), cfg); err == nil {
+		t.Fatal("wrong key accepted")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "sample" {
+		t.Fatal("key failure ran cleanup")
 	}
 }

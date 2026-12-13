@@ -385,7 +385,14 @@ func TestObservableIssuer_6Stages_SSE_Permissions_SingleFlight_And_Redaction(t *
 	}
 
 	// Verify PEM files & permissions on disk.
-	certDir := env.cfg.CertDir(cert.ID)
+	active, err := env.db.GetCertificate(ctx, cert.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := active.CertDir
+	if filepath.Dir(certDir) != env.cfg.CertDir(cert.ID) {
+		t.Fatal("active generation outside certificate directory")
+	}
 	checkMode := func(name string, want os.FileMode) []byte {
 		p := filepath.Join(certDir, name)
 		info, err := os.Stat(p)

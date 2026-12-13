@@ -27,7 +27,7 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <ModalDialog :open="open" :title="title" max-width="md" @close="emit('cancel')">
+  <ModalDialog :open="open" :title="title" max-width="md" @close="!loading && emit('cancel')">
     <div class="flex items-start gap-3.5">
       <div
         class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
@@ -41,7 +41,7 @@ const emit = defineEmits<{
     <template #footer>
       <button
         type="button"
-        class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50"
+        data-initial-focus class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50"
         :disabled="loading"
         @click="emit('cancel')"
       >

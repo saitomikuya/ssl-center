@@ -89,6 +89,7 @@ func NewService(
 	maint model.MaintenanceCoordinator,
 	reloader model.ScheduleReloader,
 ) *Service {
+	database.AttachCipher(cipher)
 	return &Service{
 		cfg:        cfg,
 		db:         database,
@@ -113,6 +114,13 @@ func (s *Service) ExportBackup(ctx context.Context, w io.Writer) error {
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 
+	s.db.Artifacts.RLock()
+	locked := true
+	defer func() {
+		if locked {
+			s.db.Artifacts.RUnlock()
+		}
+	}()
 	expDBPath := filepath.Join(workDir, "app.db")
 	if err := s.db.ExportVacuumInto(ctx, expDBPath); err != nil {
 		return fmt.Errorf("export sqlite snapshot: %w", err)
@@ -166,7 +174,12 @@ func (s *Service) ExportBackup(ctx context.Context, w io.Writer) error {
 		return fmt.Errorf("hash staged master.key: %w", err)
 	}
 
-	certsDir := s.cfg.CertsDir()
+	certsDir := filepath.Join(workDir, "certs")
+	if err := copyDir(s.cfg.CertsDir(), certsDir); err != nil {
+		return fmt.Errorf("stage certificates: %w", err)
+	}
+	s.db.Artifacts.RUnlock()
+	locked = false
 	if info, statErr := os.Stat(certsDir); statErr == nil && info.IsDir() {
 		err := filepath.WalkDir(certsDir, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -332,7 +345,7 @@ func (s *Service) RestoreBackup(ctx context.Context, r io.Reader, maxBytes int64
 		}
 	}
 
-	// 3. Validate candidate master.key and candidate app.db (integrity_check + 12 tables + test-decrypt).
+	// 3. Validate candidate master.key and candidate app.db (integrity_check, versioned schema and test-decrypt).
 	candKeyPath := filepath.Join(stageDir, "master.key")
 	candKey, err := os.ReadFile(candKeyPath)
 	if err != nil {
@@ -352,6 +365,10 @@ func (s *Service) RestoreBackup(ctx context.Context, r io.Reader, maxBytes int64
 		return nil, err
 	}
 
+	secrets, err := s.prepareCandidate(ctx, stageDir, candCipher)
+	if err != nil {
+		return nil, &ValidationError{Message: "备份数据库或证书校验失败: " + err.Error(), Cause: err}
+	}
 	// 4. Acquire global maintenance lock (strictly defer EndMaintenance AFTER err == nil).
 	if s.maint != nil {
 		if err := s.maint.BeginMaintenance(ctx); err != nil {
@@ -360,104 +377,26 @@ func (s *Service) RestoreBackup(ctx context.Context, r io.Reader, maxBytes int64
 		defer s.maint.EndMaintenance()
 	}
 
-	// 5. Move/snapshot existing live data to <DATA_DIR>/pre_restore_<ts>/
+	if err := s.waitForTraffic(ctx); err != nil {
+		return nil, err
+	}
+	defer s.db.Traffic.Unlock()
+	s.db.Artifacts.Lock()
+	defer s.db.Artifacts.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx = context.WithoutCancel(ctx)
 	now := s.clock().UTC()
-	ts := now.Format("20060102T150405Z")
-	preDir := filepath.Join(s.cfg.DataDir, "pre_restore_"+ts)
-	if _, statErr := os.Stat(preDir); statErr == nil {
-		preDir = fmt.Sprintf("%s_%d", preDir, now.UnixNano()%1000000)
+	preDir, err := os.MkdirTemp(s.cfg.DataDir, "pre_restore_"+now.Format("20060102T150405Z")+"-")
+	if err != nil {
+		return nil, err
 	}
-	if err := os.MkdirAll(preDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create pre_restore dir: %w", err)
-	}
-
-	liveMasterPath := s.cfg.MasterKeyPath()
-	preMasterPath := filepath.Join(preDir, "master.key")
-	hadMasterKey := false
-	if _, err := os.Stat(liveMasterPath); err == nil {
-		if copyErr := copyFileWithMode(liveMasterPath, preMasterPath, 0o600); copyErr != nil {
-			return nil, fmt.Errorf("backup existing master.key: %w", copyErr)
-		}
-		hadMasterKey = true
-	}
-
-	liveCertsDir := s.cfg.CertsDir()
-	preCertsDir := filepath.Join(preDir, "certs")
-	hadCertsDir := false
-	if info, err := os.Stat(liveCertsDir); err == nil && info.IsDir() {
-		if moveErr := moveDir(liveCertsDir, preCertsDir); moveErr != nil {
-			return nil, fmt.Errorf("backup existing certs dir: %w", moveErr)
-		}
-		hadCertsDir = true
-	}
-
-	restoreMasterAndCerts := func() {
-		if hadMasterKey {
-			if oldKey, err := os.ReadFile(preMasterPath); err == nil {
-				_ = crypto.WriteMasterKeyAtomic(liveMasterPath, oldKey)
-				crypto.ZeroBytes(oldKey)
-			}
-		}
-		_ = os.RemoveAll(liveCertsDir)
-		if hadCertsDir {
-			_ = moveDir(preCertsDir, liveCertsDir)
-		}
-	}
-
-	// 6. Atomically swap master.key (0600), certs/, and app.db via db.SwapDB.
-	if err := crypto.WriteMasterKeyAtomic(liveMasterPath, candKey); err != nil {
-		restoreMasterAndCerts()
-		return nil, fmt.Errorf("install restored master.key: %w", err)
-	}
-
-	stageCertsDir := filepath.Join(stageDir, "certs")
-	if info, err := os.Stat(stageCertsDir); err == nil && info.IsDir() {
-		if moveErr := moveDir(stageCertsDir, liveCertsDir); moveErr != nil {
-			restoreMasterAndCerts()
-			return nil, fmt.Errorf("install restored certs dir: %w", moveErr)
-		}
-	} else {
-		if mkErr := os.MkdirAll(liveCertsDir, 0o755); mkErr != nil {
-			restoreMasterAndCerts()
-			return nil, fmt.Errorf("create empty certs dir: %w", mkErr)
-		}
-	}
-
-	preDBPath := filepath.Join(preDir, "app.db")
-	if err := s.db.SwapDB(func(dbPath string) error {
-		hadOldDB := false
-		if _, statErr := os.Stat(dbPath); statErr == nil {
-			if copyErr := copyFileWithMode(dbPath, preDBPath, 0o600); copyErr != nil {
-				return fmt.Errorf("snapshot existing app.db to pre_restore: %w", copyErr)
-			}
-			hadOldDB = true
-		}
-
-		if err := installFileAtomic(candDBPath, dbPath, 0o600); err != nil {
-			if hadOldDB {
-				_ = installFileAtomic(preDBPath, dbPath, 0o600)
-			}
-			return fmt.Errorf("install restored app.db: %w", err)
-		}
-		return nil
-	}); err != nil {
-		restoreMasterAndCerts()
-		return nil, fmt.Errorf("swap database: %w", err)
-	}
-
-	// 7. Reload cipher key, re-hydrate SecretRedactor, clear sessions, reload schedule.
-	if err := s.cipher.ReloadKey(candKey); err != nil {
-		return nil, fmt.Errorf("reload cipher key: %w", err)
+	if err := s.switchGeneration(ctx, stageDir, preDir, candKey); err != nil {
+		return nil, err
 	}
 	if s.redactor != nil {
-		secrets, err := CollectAllSecrets(ctx, s.db, s.cipher)
-		if err != nil {
-			return nil, fmt.Errorf("reload secret redactor: %w", err)
-		}
 		s.redactor.ReplaceAll(secrets)
-	}
-	if err := s.db.DeleteAllSessions(ctx); err != nil {
-		return nil, fmt.Errorf("clear restored sessions: %w", err)
 	}
 	if s.reloader != nil {
 		_ = s.reloader.ReloadSchedule(ctx)
@@ -476,7 +415,7 @@ func (s *Service) RestoreBackup(ctx context.Context, r io.Reader, maxBytes int64
 		RestoredAt:      now,
 		PreRestoreDir:   preDir,
 		ReloginRequired: true,
-		Message:         "Backup restored successfully. Please sign in with the administrator password from the restored backup.",
+		Message:         "备份已恢复，请用备份中的管理员密码重新登录，在设置页核对外部主机与部署路径。",
 	}, nil
 }
 
@@ -561,7 +500,15 @@ func CollectAllSecrets(ctx context.Context, database *db.DB, cipher *crypto.Ciph
 	if err != nil {
 		return nil, err
 	}
+	deps, err := database.ListAllDeployments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, dep := range deps {
+		addSecret(dep.ReloadWebhookURL)
+	}
 	for _, wh := range webhooks {
+		addSecret(wh.URL)
 		if wh.HeadersEnc != "" {
 			plain, err := cipher.Decrypt(wh.HeadersEnc, "webhooks:headers_enc")
 			if err != nil {
@@ -749,12 +696,20 @@ func validateCandidateSQLite(ctx context.Context, candDBPath string, candCipher 
 	}
 	_ = rows.Close()
 
-	if len(gotTables) != len(expectedTables) {
-		return &ValidationError{Message: fmt.Sprintf("candidate app.db has %d tables, expected %d", len(gotTables), len(expectedTables))}
+	var schema int
+	if err := sqlDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&schema); err != nil || schema < 1 || schema > db.SchemaVersion {
+		return &ValidationError{Message: "unsupported database schema", Cause: err}
 	}
-	for i := range expectedTables {
-		if gotTables[i] != expectedTables[i] {
-			return &ValidationError{Message: fmt.Sprintf("candidate app.db schema mismatch: got %v, want %v", gotTables, expectedTables)}
+	tables := expectedTables
+	if schema >= 2 {
+		tables = append(append([]string{}, expectedTables[:len(expectedTables)-1]...), "webhook_deliveries", "webhooks")
+	}
+	if len(gotTables) != len(tables) {
+		return &ValidationError{Message: fmt.Sprintf("candidate app.db has %d tables, expected %d", len(gotTables), len(tables))}
+	}
+	for i := range tables {
+		if gotTables[i] != tables[i] {
+			return &ValidationError{Message: fmt.Sprintf("candidate app.db schema mismatch: got %v, want %v", gotTables, tables)}
 		}
 	}
 

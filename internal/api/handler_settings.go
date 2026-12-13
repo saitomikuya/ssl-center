@@ -84,6 +84,10 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.SnapshotKeep != nil && (*req.SnapshotKeep < 0 || *req.SnapshotKeep > 10000) {
+		Fail(w, 400, CodeBadRequest, "快照保留份数应为 0 至 10000", nil)
+		return
+	}
 	oldSettings, err := h.db.GetSettingsDTO(r.Context())
 	if err != nil {
 		MapDBError(w, err)

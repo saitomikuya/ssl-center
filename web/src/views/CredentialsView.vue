@@ -204,6 +204,10 @@ async function handleSetDefaultCA(item: CAAccountDTO) {
   }
 }
 
+function confirmKeyExport(account: (typeof caList.value)[number]) {
+  if (window.confirm('即将读取此 CA 账户的 ACME 账户私钥。仅在安全环境中查看，导出操作将记录在审计日志中。')) void handleExportCAKey(account)
+}
+
 async function handleExportCAKey(item: CAAccountDTO) {
   exportKeyLoading.value = true
   exportKeyData.value = null
@@ -654,11 +658,11 @@ onMounted(() => {
         </button>
       </div>
 
-      <div v-else class="grid gap-4 md:grid-cols-2">
+      <div v-else class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div
           v-for="ca in caList"
           :key="ca.id"
-          class="flex flex-col justify-between rounded-xl border bg-white p-5 shadow-sm transition"
+          class="flex min-w-0 flex-col justify-between rounded-xl border bg-white p-5 shadow-sm transition"
           :class="ca.is_default ? 'border-indigo-200 ring-1 ring-indigo-100' : 'border-slate-200'"
         >
           <div>
@@ -694,17 +698,17 @@ onMounted(() => {
             </div>
 
             <dl class="mt-4 space-y-1.5 text-xs text-slate-600">
-              <div class="flex justify-between gap-2">
+              <div class="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-2">
                 <dt class="text-slate-400">联系邮箱</dt>
                 <dd class="font-medium text-slate-800">{{ ca.email }}</dd>
               </div>
-              <div class="flex justify-between gap-2">
+              <div class="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-2">
                 <dt class="shrink-0 text-slate-400">Account URI</dt>
-                <dd class="truncate font-mono text-[11px] text-slate-600" :title="ca.account_uri">
+                <dd class="break-all font-mono text-[11px] text-slate-600" :title="ca.account_uri">
                   {{ ca.account_uri || '—' }}
                 </dd>
               </div>
-              <div class="flex justify-between gap-2">
+              <div class="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-2">
                 <dt class="text-slate-400">创建时间</dt>
                 <dd class="tabular-nums">{{ formatDateTime(ca.created_at) }}</dd>
               </div>
@@ -724,7 +728,7 @@ onMounted(() => {
             <button
               type="button"
               class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              @click="handleExportCAKey(ca)"
+              @click="confirmKeyExport(ca)"
             >
               <Download class="h-3.5 w-3.5 text-slate-500" />
               导出 acme.key
@@ -771,11 +775,11 @@ onMounted(() => {
         </button>
       </div>
 
-      <div v-else class="grid gap-4 md:grid-cols-2">
+      <div v-else class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div
           v-for="dns in dnsList"
           :key="dns.id"
-          class="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
+          class="flex min-w-0 flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
         >
           <div>
             <div class="flex items-start justify-between gap-3">
@@ -810,11 +814,11 @@ onMounted(() => {
             </div>
 
             <dl class="mt-4 space-y-1.5 text-xs text-slate-600">
-              <div class="flex justify-between gap-2">
+              <div class="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-2">
                 <dt class="text-slate-400">上次测试</dt>
                 <dd class="tabular-nums">{{ formatDateTime(dns.last_tested_at) }}</dd>
               </div>
-              <div v-if="dns.last_test_msg" class="flex justify-between gap-2">
+              <div v-if="dns.last_test_msg" class="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-2">
                 <dt class="shrink-0 text-slate-400">测试回显</dt>
                 <dd class="truncate text-right text-slate-700" :title="dns.last_test_msg">
                   {{ dns.last_test_msg }}

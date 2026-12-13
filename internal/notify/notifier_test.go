@@ -345,3 +345,54 @@ func bytesContains(haystack, needle []byte) bool {
 	}
 	return false
 }
+
+func TestDurableNotificationRestartAndDeduplication(t *testing.T) {
+	database, cipher, redactor := setupNotifyTest(t)
+	ctx := context.Background()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Webhook-Event-ID") != "event-42" {
+			t.Error("missing event id")
+		}
+		switch requests.Add(1) {
+		case 1:
+			w.WriteHeader(429)
+		case 2:
+			w.WriteHeader(503)
+		default:
+			w.WriteHeader(204)
+		}
+	}))
+	defer server.Close()
+	wh := &model.Webhook{Name: "local", URL: server.URL, Enabled: true, EventsJSON: `["deploy.failed"]`}
+	if _, err := database.CreateWebhook(ctx, wh); err != nil {
+		t.Fatal(err)
+	}
+	queue := NewWebhookNotifier(database, cipher, redactor, WithDurableDelivery(), WithRetryDelays(nil))
+	evt := model.WebhookEvent{Event: "deploy.failed", EventID: "event-42", Title: "test"}
+	for range 2 {
+		if err := queue.Emit(ctx, evt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatal("Emit waited for external delivery")
+	}
+	if item, err := database.ClaimDelivery(ctx, time.Now()); err != nil || item == nil {
+		t.Fatal("missing queue item")
+	}
+	if err := database.RecoverInterrupted(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !queue.processOne(ctx) || !queue.processOne(ctx) {
+		t.Fatal("lost queued delivery")
+	}
+	items, err := database.RecentDeliveries(ctx, true)
+	if len(items) != 1 || items[0].Attempts != 3 || requests.Load() != 2 || err != nil {
+		t.Fatalf("unexpected results %+v %v", items, err)
+	}
+	evt.EventID = "event-42"
+	if err := queue.Emit(ctx, evt); err != nil || queue.processOne(ctx) {
+		t.Fatal("redelivered duplicate")
+	}
+}

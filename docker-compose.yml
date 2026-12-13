@@ -9,22 +9,23 @@ services:
     restart: unless-stopped
     stop_grace_period: 20s
     ports:
-      # 生产环境建议配合反向代理，改为 "127.0.0.1:8080:8080"
-      - "8080:8080"
+      # 默认仅同机可连接。已部署的反代请保留原网络与挂载关系。
+      - "127.0.0.1:8080:8080"
     environment:
       TZ: Asia/Shanghai
       DATA_DIR: /data
       LISTEN_ADDR: ":8080"
       # 首次启动预设管理员密码（留空则自动生成 16 位随机密码并打印到容器日志，首次登录强制改密）
-      # INIT_PASSWORD: "ChangeMeStrongPass123!"
+      # INIT_PASSWORD: "${INIT_PASSWORD}"
       # INIT_FORCE_CHANGE: "false"
-      # 反向代理 HTTPS 终止时建议设为 TRUST_PROXY: "true"，COOKIE_SECURE 保持 "auto"
+      # 仅 HTTPS 站点建议 COOKIE_SECURE=true。启用代理信任时按实际直连地址限制来源。
       # COOKIE_SECURE: "auto"
       # TRUST_PROXY: "false"
+      # TRUSTED_PROXY_CIDRS: "172.24.0.2/32"
       # LOG_LEVEL: "info"
     volumes:
       - ./data:/data
-      # 如需使用内置 Local 主机模式管理同宿主机 Caddy 容器，请取消下方注释，
+      # SSH 模式无需下列挂载。Docker Socket 授予宿主机管理权限，仅在明确需要时启用。
       # 并将宿主机实际的 Caddyfile 所在目录与证书目录以相同路径挂载进容器（读写，否则会提示 file does not exist）：
       # - /var/run/docker.sock:/var/run/docker.sock
       # - /opt/caddy:/opt/caddy

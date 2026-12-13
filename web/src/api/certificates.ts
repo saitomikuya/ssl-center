@@ -13,8 +13,8 @@ export function listCertificates() {
   return apiRequest<CertificateDTO[]>('/certificates')
 }
 
-export function getCertificate(id: number) {
-  return apiRequest<CertificateDTO>(`/certificates/${id}`)
+export function getCertificate(id: number, signal?: AbortSignal) {
+  return apiRequest<CertificateDTO>(`/certificates/${id}`, { signal })
 }
 
 export function createCertificate(req: CreateCertRequest) {
@@ -43,16 +43,16 @@ export function issueCertificate(id: number) {
   })
 }
 
-export function listCertificateJobs(id: number) {
-  return apiRequest<CertJobDTO[]>(`/certificates/${id}/jobs`)
+export function listCertificateJobs(id: number, before = 0, signal?: AbortSignal) {
+  return apiRequest<CertJobDTO[]>(`/certificates/${id}/jobs?summary=1&before=${before}`, { signal })
 }
 
-export function getCertJob(jobId: number) {
-  return apiRequest<CertJobDTO>(`/cert-jobs/${jobId}`)
+export function getCertJob(jobId: number, offset = 0, signal?: AbortSignal) {
+  return apiRequest<CertJobDTO>(`/cert-jobs/${jobId}?tail=1&offset=${offset}`, { signal })
 }
 
-export function getCertJobStreamUrl(jobId: number): string {
-  return `/api/v1/cert-jobs/${jobId}/stream`
+export function getCertJobStreamUrl(jobId: number, offset: number): string {
+  return `/api/v1/cert-jobs/${jobId}/stream?offset=${offset}`
 }
 
 export function exportCertificatePEM(id: number, req: CertPEMRequest) {
@@ -64,4 +64,16 @@ export function exportCertificatePEM(id: number, req: CertPEMRequest) {
 
 export function downloadCertificateBundle(id: number) {
   return apiDownload(`/certificates/${id}/bundle.zip`, 'GET', `cert_${id}.zip`)
+}
+
+export interface RenewalAdvice {
+  status: 'available' | 'unsupported' | 'unavailable'
+  fingerprint: string
+  start?: string
+  end?: string
+  retry_seconds?: number
+}
+
+export function getRenewalAdvice(id: number, signal: AbortSignal) {
+  return apiRequest<RenewalAdvice>(`/certificates/${id}/renewal-info`, { signal })
 }

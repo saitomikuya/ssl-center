@@ -23,11 +23,15 @@ func (d *DB) CreateWebhook(ctx context.Context, w *model.Webhook) (int64, error)
 		w.EventsJSON = `["cert.issue_failed","cert.expiring_soon","deploy.failed","caddy.reload_failed"]`
 	}
 
+	protected, err := d.seal(w.URL, "webhooks:url")
+	if err != nil {
+		return 0, err
+	}
 	res, err := sqlDB.ExecContext(ctx, `
 		INSERT INTO webhooks (
 			name, url, headers_enc, secret_enc, events_json, enabled, last_error, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, w.Name, w.URL, w.HeadersEnc, w.SecretEnc, w.EventsJSON, boolToInt(w.Enabled), w.LastError, nowStr, nowStr)
+	`, w.Name, protected, w.HeadersEnc, w.SecretEnc, w.EventsJSON, boolToInt(w.Enabled), w.LastError, nowStr, nowStr)
 	if err != nil {
 		return 0, mapSQLiteErr(err)
 	}
@@ -54,7 +58,7 @@ func (d *DB) GetWebhook(ctx context.Context, id int64) (*model.Webhook, error) {
 		       last_status_code, last_error, last_triggered_at, created_at, updated_at
 		FROM webhooks WHERE id = ?
 	`, id)
-	return scanWebhook(row)
+	return d.scanWebhook(row)
 }
 
 func (d *DB) ListWebhooks(ctx context.Context) ([]model.Webhook, error) {
@@ -89,7 +93,7 @@ func (d *DB) queryWebhooks(ctx context.Context, query string, args ...any) ([]mo
 
 	out := make([]model.Webhook, 0)
 	for rows.Next() {
-		w, err := scanWebhook(rows)
+		w, err := d.scanWebhook(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -107,11 +111,15 @@ func (d *DB) UpdateWebhook(ctx context.Context, w *model.Webhook) error {
 		return err
 	}
 	now := time.Now().UTC()
+	protected, err := d.seal(w.URL, "webhooks:url")
+	if err != nil {
+		return err
+	}
 	res, err := sqlDB.ExecContext(ctx, `
 		UPDATE webhooks SET
 			name = ?, url = ?, headers_enc = ?, secret_enc = ?, events_json = ?, enabled = ?, updated_at = ?
 		WHERE id = ?
-	`, w.Name, w.URL, w.HeadersEnc, w.SecretEnc, w.EventsJSON, boolToInt(w.Enabled), formatDBTime(now), w.ID)
+	`, w.Name, protected, w.HeadersEnc, w.SecretEnc, w.EventsJSON, boolToInt(w.Enabled), formatDBTime(now), w.ID)
 	if err != nil {
 		return mapSQLiteErr(err)
 	}
@@ -170,7 +178,7 @@ func (d *DB) DeleteWebhook(ctx context.Context, id int64) error {
 	return nil
 }
 
-func scanWebhook(r rowScanner) (*model.Webhook, error) {
+func (d *DB) scanWebhook(r rowScanner) (*model.Webhook, error) {
 	var w model.Webhook
 	var enabled int
 	var lastCode sql.NullInt64
@@ -188,5 +196,9 @@ func scanWebhook(r rowScanner) (*model.Webhook, error) {
 	w.LastTriggeredAt = scanNullTime(lastTriggered)
 	w.CreatedAt = parseDBTime(createdAt)
 	w.UpdatedAt = parseDBTime(updatedAt)
+	w.URL, err = d.unseal(w.URL, "webhooks:url")
+	if err != nil {
+		return nil, err
+	}
 	return &w, nil
 }

@@ -79,7 +79,7 @@ func (h *WebhookHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var headersEnc string
-	var newSecrets []string
+	newSecrets := []string{req.URL}
 	if len(req.Headers) > 0 {
 		hdrBytes, err := json.Marshal(req.Headers)
 		if err != nil {
@@ -171,7 +171,8 @@ func (h *WebhookHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 		existing.Name = name
 	}
-	if req.URL != nil {
+	previousURL := existing.URL
+	if req.URL != nil && strings.TrimSpace(*req.URL) != maskedEndpoint(existing.URL) {
 		u := strings.TrimSpace(*req.URL)
 		if !isValidWebhookURL(u) {
 			Fail(w, http.StatusBadRequest, CodeBadRequest, "Valid http:// or https:// webhook URL is required", nil)
@@ -197,6 +198,10 @@ func (h *WebhookHandler) Update(w http.ResponseWriter, r *http.Request) {
 
 	var oldSecrets []string
 	var newSecrets []string
+	if previousURL != existing.URL {
+		oldSecrets = append(oldSecrets, previousURL)
+		newSecrets = append(newSecrets, existing.URL)
+	}
 
 	// Partial secret update semantics: preserve headers when omitted or empty.
 	if len(req.Headers) > 0 {
@@ -297,7 +302,7 @@ func (h *WebhookHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var oldSecrets []string
+	oldSecrets := []string{existing.URL}
 	for _, v := range h.decryptHeadersMap(existing.HeadersEnc) {
 		if v != "" {
 			oldSecrets = append(oldSecrets, v)
@@ -393,7 +398,7 @@ func (h *WebhookHandler) toDTO(w *model.Webhook) model.WebhookDTO {
 	return model.WebhookDTO{
 		ID:              w.ID,
 		Name:            w.Name,
-		URL:             w.URL,
+		URL:             maskedEndpoint(w.URL),
 		HeaderKeys:      headerKeys,
 		HasSecret:       w.SecretEnc != "",
 		Events:          events,
@@ -419,6 +424,19 @@ func (h *WebhookHandler) decryptHeadersMap(enc string) map[string]string {
 		return nil
 	}
 	return m
+}
+
+// Return a recognizable origin while withholding userinfo, path and query
+// credentials. Clients may omit a URL on edit or echo the displayed value.
+func maskedEndpoint(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "•••"
+	}
+	return u.Scheme + "://" + u.Host + "/•••"
 }
 
 func isValidWebhookURL(raw string) bool {

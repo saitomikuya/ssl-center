@@ -6,8 +6,8 @@ import type {
   UpdateDeploymentRequest,
 } from '@/types/api'
 
-export function listCertificateDeployments(certId: number) {
-  return apiRequest<DeploymentDTO[]>(`/certificates/${certId}/deployments`)
+export function listCertificateDeployments(certId: number, signal?: AbortSignal) {
+  return apiRequest<DeploymentDTO[]>(`/certificates/${certId}/deployments`, { signal })
 }
 
 export function createCertificateDeployment(certId: number, req: CreateDeploymentRequest) {
@@ -36,6 +36,14 @@ export function pushDeployment(id: number) {
   })
 }
 
-export function listDeploymentLogs(id: number) {
-  return apiRequest<DeployLog[]>(`/deployments/${id}/logs`)
+export function listDeploymentLogs(id: number, before = 0, signal?: AbortSignal) {
+  return apiRequest<DeployLog[]>(`/deployments/${id}/logs?summary=1&limit=50&before=${before}`, { signal })
+}
+
+export function deploymentLog(id: number, log: number, signal?: AbortSignal) {
+  return apiRequest<DeployLog>(`/deployments/${id}/logs/${log}`, { signal })
+}
+
+export function recoverDeployment(id: number) {
+  return apiRequest<{ recovered: boolean }>(`/deployments/${id}/recover`, { method: 'POST' })
 }

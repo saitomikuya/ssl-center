@@ -1,3 +1,5 @@
+import { ApiError } from '@/api/client'
+import { showToast } from '@/stores/toast'
 import { createRouter, createWebHistory } from 'vue-router'
 import { getMe } from '@/api/auth'
 import { applyAuthMe, authState, clearAuthState } from '@/stores/auth'
@@ -12,7 +14,13 @@ const SettingsView = () => import('@/views/SettingsView.vue')
 
 export const router = createRouter({
   history: createWebHistory(),
+  scrollBehavior(to, _from, saved) {
+    if (saved) return saved
+    if (to.hash === '#deliveries' || to.hash === '#webhooks') return { el: to.hash, top: 92 }
+    return { top: 0 }
+  },
   routes: [
+    { path: '/connection', name: 'connection', component: () => import('@/views/ConnectionView.vue'), meta: { public: true } },
     { path: '/login', name: 'login', component: LoginView, meta: { public: true } },
     {
       path: '/change-password',
@@ -34,13 +42,16 @@ async function ensureAuthChecked() {
   try {
     const me = await getMe()
     applyAuthMe(me)
-  } catch {
-    clearAuthState()
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) clearAuthState()
+    else authState.connectionError = err instanceof Error ? err.message : '连接失败，请检查网络后重试'
   }
 }
 
 router.beforeEach(async (to) => {
+  if (to.name === 'connection') return true
   await ensureAuthChecked()
+  if (authState.connectionError) return { path: '/connection', query: { redirect: to.fullPath } }
 
   if (to.meta.public) {
     if (authState.authenticated) {
@@ -58,4 +69,10 @@ router.beforeEach(async (to) => {
   }
 
   return true
+})
+
+router.onError((error) => {
+  if (/dynamically imported module|module script|chunk|Importing a module/i.test(error.message)) {
+    if (window.confirm('页面资源已更新或网络暂时不可用。请先保留草稿。现在刷新页面吗？')) window.location.reload()
+  } else showToast('error', '页面加载失败，请稍后重试')
 })

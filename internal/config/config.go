@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,14 +21,15 @@ const (
 
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
-	DataDir         string
-	ListenAddr      string
-	InitPassword    string
-	InitForceChange bool
-	CookieSecure    CookieSecureMode
-	TrustProxy      bool
-	LogLevel        string
-	TZ              string
+	DataDir           string
+	ListenAddr        string
+	InitPassword      string
+	InitForceChange   bool
+	CookieSecure      CookieSecureMode
+	TrustProxy        bool
+	TrustedProxyCIDRs []netip.Prefix
+	LogLevel          string
+	TZ                string
 }
 
 // Load reads configuration from environment variables with safe production defaults.
@@ -41,6 +43,16 @@ func Load() (*Config, error) {
 		TrustProxy:      parseBoolEnv("TRUST_PROXY", false),
 		LogLevel:        strings.ToLower(getEnvDefault("LOG_LEVEL", "info")),
 		TZ:              getEnvDefault("TZ", "Asia/Shanghai"),
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("TRUSTED_PROXY_CIDRS")); raw != "" {
+		for _, value := range strings.Split(raw, ",") {
+			prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+			if err != nil {
+				return nil, fmt.Errorf("invalid TRUSTED_PROXY_CIDRS entry %q: %w", value, err)
+			}
+			cfg.TrustedProxyCIDRs = append(cfg.TrustedProxyCIDRs, prefix.Masked())
+		}
 	}
 
 	if cfg.ListenAddr == "" {

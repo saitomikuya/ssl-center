@@ -110,34 +110,50 @@ func (d *DB) GetSettingsDTO(ctx context.Context) (*model.SettingsDTO, error) {
 			dto.LogMaxRows = n
 		}
 	}
+	dto.SnapshotKeep, _ = strconv.Atoi(all["snapshot_keep"])
 	return dto, nil
 }
 
 func (d *DB) UpdateSettings(ctx context.Context, req model.UpdateSettingsRequest) error {
+	values := map[string]string{}
 	if req.InspectTime != nil {
-		if err := d.SetSetting(ctx, model.SettingInspectTime, *req.InspectTime); err != nil {
-			return err
-		}
+		values[model.SettingInspectTime] = *req.InspectTime
 	}
 	if req.RenewBeforeDays != nil {
-		if err := d.SetSetting(ctx, model.SettingRenewBeforeDays, strconv.Itoa(*req.RenewBeforeDays)); err != nil {
-			return err
-		}
+		values[model.SettingRenewBeforeDays] = strconv.Itoa(*req.RenewBeforeDays)
 	}
 	if req.ExpiringWarnDays != nil {
-		if err := d.SetSetting(ctx, model.SettingExpiringWarnDays, strconv.Itoa(*req.ExpiringWarnDays)); err != nil {
-			return err
-		}
+		values[model.SettingExpiringWarnDays] = strconv.Itoa(*req.ExpiringWarnDays)
 	}
 	if req.LogRetentionDays != nil {
-		if err := d.SetSetting(ctx, model.SettingLogRetentionDays, strconv.Itoa(*req.LogRetentionDays)); err != nil {
-			return err
-		}
+		values[model.SettingLogRetentionDays] = strconv.Itoa(*req.LogRetentionDays)
 	}
 	if req.LogMaxRows != nil {
-		if err := d.SetSetting(ctx, model.SettingLogMaxRows, strconv.Itoa(*req.LogMaxRows)); err != nil {
+		values[model.SettingLogMaxRows] = strconv.Itoa(*req.LogMaxRows)
+	}
+	if req.SnapshotKeep != nil {
+		values["snapshot_keep"] = strconv.Itoa(*req.SnapshotKeep)
+	}
+	return d.SetSettings(ctx, values)
+}
+
+func (d *DB) SetSettings(ctx context.Context, values map[string]string) error {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	conn, err := d.conn()
+	if err != nil {
+		return err
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := formatDBTime(time.Now())
+	for k, v := range values {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO settings (key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", k, v, now); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }

@@ -77,7 +77,10 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 // Logout handles POST /api/v1/auth/logout.
 func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie(auth.SessionCookieName); err == nil && cookie.Value != "" {
-		_ = h.authSvc.Logout(r.Context(), cookie.Value)
+		if err := h.authSvc.Logout(r.Context(), cookie.Value); err != nil {
+			Fail(w, 500, CodeInternalError, "会话撤销失败，请重试", nil)
+			return
+		}
 	}
 	auth.ClearSessionCookie(w, r, h.cfg.CookieSecure)
 	OK(w, map[string]any{

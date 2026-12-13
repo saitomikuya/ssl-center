@@ -27,6 +27,8 @@ import {
   testWebhook,
   updateWebhook,
 } from '@/api/webhooks'
+import OperationsPanel from '@/components/OperationsPanel.vue'
+import { clearDrafts, caddyDrafts } from '@/stores/drafts'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import ModalDialog from '@/components/ui/ModalDialog.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
@@ -40,6 +42,9 @@ const router = useRouter()
 // ============================================================================
 // Scheduler & Log Retention
 // ============================================================================
+const operations = ref<InstanceType<typeof OperationsPanel>>()
+const settingsLoaded = ref(false)
+const savedKeep = ref(0)
 const settingsLoading = ref(false)
 const settingsSaving = ref(false)
 const pruning = ref(false)
@@ -51,6 +56,7 @@ const settingsForm = reactive({
   expiring_warn_days: 7,
   log_retention_days: 30,
   log_max_rows: 5000,
+  snapshot_keep: 0,
   timezone: 'Asia/Shanghai',
 })
 
@@ -59,6 +65,8 @@ async function loadSettings() {
   try {
     const s = await getSettings()
     Object.assign(settingsForm, s)
+    savedKeep.value = s.snapshot_keep || 0
+    settingsLoaded.value = true
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '加载系统配置失败')
   } finally {
@@ -67,6 +75,10 @@ async function loadSettings() {
 }
 
 async function saveSettings() {
+  if (!settingsLoaded.value || settingsSaving.value) return
+  const keep = Number(settingsForm.snapshot_keep)
+  if (keep > 0 && (!savedKeep.value || keep < savedKeep.value) &&
+    !confirm(`今后清理时，每台主机将按最近 ${keep} 份快照保留，额外保留必要的恢复版本。确认启用清理吗？`)) return
   settingsSaving.value = true
   try {
     const updated = await updateSettings({
@@ -75,8 +87,10 @@ async function saveSettings() {
       expiring_warn_days: Number(settingsForm.expiring_warn_days),
       log_retention_days: Number(settingsForm.log_retention_days),
       log_max_rows: Number(settingsForm.log_max_rows),
+      snapshot_keep: keep,
     })
     Object.assign(settingsForm, updated)
+    savedKeep.value = updated.snapshot_keep || 0
     showToast('success', '调度与日志保留策略已保存')
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '保存设置失败')
@@ -90,6 +104,7 @@ async function handlePruneLogs() {
   try {
     const res = await pruneLogs()
     pruneResult.value = res
+    void operations.value?.refresh()
     showToast('success', `日志清理完成，共删除 ${res.total_deleted} 条记录`)
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '日志清理失败')
@@ -165,7 +180,7 @@ function openEditWebhook(wh: WebhookDTO) {
   headersEditMode.value = 'kv'
   Object.assign(webhookForm, {
     name: wh.name,
-    url: wh.url,
+    url: '',
     secret: '',
     enabled: wh.enabled,
     events: [...wh.events],
@@ -204,7 +219,7 @@ function buildHeadersMap(): Record<string, string> | undefined {
 }
 
 async function submitWebhook() {
-  if (!webhookForm.name.trim() || !webhookForm.url.trim()) {
+  if (!webhookForm.name.trim() || (!editingWebhook.value && !webhookForm.url.trim())) {
     showToast('warning', '请填写 Webhook 名称和 URL')
     return
   }
@@ -222,7 +237,7 @@ async function submitWebhook() {
     if (editingWebhook.value) {
       await updateWebhook(editingWebhook.value.id, {
         name: webhookForm.name.trim(),
-        url: webhookForm.url.trim(),
+        url: webhookForm.url.trim() || undefined,
         headers,
         secret: webhookForm.secret.trim() ? webhookForm.secret.trim() : undefined,
         events: webhookForm.events,
@@ -323,6 +338,10 @@ async function submitPasswordChange() {
 // ============================================================================
 // Backup & Restore
 // ============================================================================
+const exportPass = ref('')
+const exportCheck = ref('')
+const restorePass = ref('')
+const exportProgress = ref(0)
 const exportingBackup = ref(false)
 const restoringBackup = ref(false)
 const restoreFile = ref<File | null>(null)
@@ -330,11 +349,19 @@ const restoreResult = ref<RestoreResult | null>(null)
 const restoreConfirmOpen = ref(false)
 
 async function handleExportBackup() {
+  if (exportingBackup.value || restoringBackup.value) return
+  const size = new TextEncoder().encode(exportPass.value).length
+  if (size && (size < 10 || size > 1024)) return showToast('warning', '备份口令应为 10 至 1024 字节')
+  if (exportPass.value !== exportCheck.value) return showToast('warning', '两次输入的口令不一致')
+  if (!confirm(`将导出数据库、主加密密钥和证书私钥。${size ? '请单独妥善保管口令，遗失后无法解密。' : '本次备份未加密，请确保保存位置安全。'}确认导出吗？`)) return
   exportingBackup.value = true
+  exportProgress.value = 0
   try {
-    await exportBackup()
-    showToast('success', '完整备份包已开始下载')
+    await exportBackup(exportPass.value, p => { exportProgress.value = p })
+    exportPass.value = exportCheck.value = ''
+    showToast('success', '备份已传输，请核对本地保存的文件')
   } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
     showToast('error', err instanceof Error ? err.message : '导出备份失败')
   } finally {
     exportingBackup.value = false
@@ -348,9 +375,10 @@ function handleRestoreFileSelect(e: Event) {
 
 function requestRestore() {
   if (!restoreFile.value) {
-    showToast('warning', '请先选择 .tar.gz 备份文件')
+    showToast('warning', '请先选择 .tar.gz 或 .age 备份文件')
     return
   }
+  if (/\.age$/i.test(restoreFile.value.name) && !restorePass.value) return showToast('warning', '请填写备份解密口令')
   restoreConfirmOpen.value = true
 }
 
@@ -358,7 +386,9 @@ async function confirmRestore() {
   if (!restoreFile.value) return
   restoringBackup.value = true
   try {
-    const res = await restoreBackup(restoreFile.value)
+    const res = await restoreBackup(restoreFile.value, restorePass.value)
+    clearDrafts()
+    restorePass.value = ''
     restoreResult.value = res
     restoreConfirmOpen.value = false
     if (res.relogin_required) {
@@ -369,6 +399,7 @@ async function confirmRestore() {
       showToast('success', res.message || '备份恢复完成')
     }
   } catch (err) {
+    restoreConfirmOpen.value = false
     showToast('error', err instanceof Error ? err.message : '备份恢复失败')
   } finally {
     restoringBackup.value = false
@@ -430,7 +461,9 @@ onMounted(() => {
           </div>
         </div>
 
+        <button v-if="!settingsLoading && !settingsLoaded" class="text-sm text-indigo-700" type="button" @click="loadSettings">读取设置失败，点击重试</button>
         <form class="space-y-4" @submit.prevent="saveSettings">
+          <fieldset :disabled="settingsSaving || !settingsLoaded">
           <div class="grid gap-4 sm:grid-cols-2">
             <div>
               <div class="mb-1 flex items-center justify-between gap-2">
@@ -451,9 +484,9 @@ onMounted(() => {
               <input
                 id="setting-renew-days"
                 v-model.number="settingsForm.renew_before_days"
-                type="number"
+                type="number" required
                 min="1"
-                max="80"
+                max="365"
                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none"
               />
             </div>
@@ -469,9 +502,9 @@ onMounted(() => {
               <input
                 id="setting-warn-days"
                 v-model.number="settingsForm.expiring_warn_days"
-                type="number"
+                type="number" required
                 min="1"
-                max="60"
+                max="365"
                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none"
               />
             </div>
@@ -480,7 +513,7 @@ onMounted(() => {
               <input
                 id="setting-log-days"
                 v-model.number="settingsForm.log_retention_days"
-                type="number"
+                type="number" required
                 min="1"
                 max="3650"
                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none"
@@ -491,13 +524,20 @@ onMounted(() => {
               <input
                 id="setting-log-rows"
                 v-model.number="settingsForm.log_max_rows"
-                type="number"
+                type="number" required
                 min="100"
                 max="1000000"
                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none"
               />
             </div>
           </div>
+
+          <div class="mt-4">
+            <label for="setting-snapshots" class="mb-1 block text-xs font-medium text-slate-700">每台主机保留快照数</label>
+            <input id="setting-snapshots" v-model.number="settingsForm.snapshot_keep" type="number" required min="0" max="10000" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            <p class="mt-1 text-xs leading-relaxed text-slate-600">0 表示不清理。启用后仍保留最近基线、可用版本和状态未确认的快照。</p>
+          </div>
+          </fieldset>
 
           <div class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4">
             <button
@@ -511,7 +551,7 @@ onMounted(() => {
 
             <button
               type="submit"
-              :disabled="settingsSaving || settingsLoading"
+              :disabled="settingsSaving || settingsLoading || !settingsLoaded"
               class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
             >
               {{ settingsSaving ? '保存中...' : '保存策略' }}
@@ -524,7 +564,7 @@ onMounted(() => {
           class="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 tabular-nums"
         >
           清理完成：签发任务 {{ pruneResult.cert_jobs_deleted }} 条 · 部署日志
-          {{ pruneResult.deploy_logs_deleted }} 条 · 审计事件 {{ pruneResult.audit_events_deleted }} 条
+          {{ pruneResult.deploy_logs_deleted }} 条 · 审计事件 {{ pruneResult.audit_events_deleted }} 条 · 通知投递 {{ pruneResult.deliveries_deleted }} 条 · 快照 {{ pruneResult.snapshots_deleted }} 份
           （共 {{ pruneResult.total_deleted }} 条，VACUUM: {{ pruneResult.vacuum_ran ? '已执行' : '未触发' }}）
         </div>
       </section>
@@ -629,7 +669,7 @@ onMounted(() => {
     </div>
 
     <!-- Webhooks Manager -->
-    <section class="rounded-xl border border-slate-200 bg-white shadow-sm">
+    <section id="webhooks" class="rounded-xl border border-slate-200 bg-white shadow-sm">
       <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-6 py-4">
         <div class="flex items-center gap-2.5">
           <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-50 text-amber-600">
@@ -724,6 +764,8 @@ onMounted(() => {
       </div>
     </section>
 
+    <OperationsPanel ref="operations" />
+
     <!-- Backup & Restore -->
     <section class="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
       <div class="mb-5 flex items-center gap-2.5">
@@ -748,14 +790,25 @@ onMounted(() => {
             <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
             <span>备份包内含主加密密钥、CA 账户私钥与证书私钥，请务必离线加密保存，切勿上传至公开网盘。</span>
           </div>
+          <div class="mt-4 space-y-2 text-xs font-medium text-slate-700">
+            <label class="block" for="backup-password">备份加密口令（可选，至少 10 字节）</label>
+            <input id="backup-password" v-model="exportPass" type="password" autocomplete="new-password" placeholder="留空导出未加密的 .tar.gz"
+              :disabled="exportingBackup" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
+            <template v-if="exportPass || exportCheck">
+              <label class="block" for="backup-check">再次输入口令</label>
+              <input id="backup-check" v-model="exportCheck" type="password" autocomplete="new-password" :disabled="exportingBackup"
+                class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
+            </template>
+            <p v-if="exportingBackup" role="status">{{ exportProgress ? `正在传输 ${exportProgress}%` : '正在准备并传输备份，请保持页面打开…' }}</p>
+          </div>
           <button
             type="button"
-            :disabled="exportingBackup"
-            class="mt-4 inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+            :disabled="exportingBackup || restoringBackup"
+            class="mt-4 inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-emerald-800 disabled:opacity-50"
             @click="handleExportBackup"
           >
             <Download class="h-4 w-4" />
-            {{ exportingBackup ? '正在打包...' : '一键导出 .tar.gz 备份' }}
+            {{ exportingBackup ? '导出中…' : exportPass ? '导出加密备份 .age' : '导出未加密备份 .tar.gz' }}
           </button>
         </div>
 
@@ -764,16 +817,21 @@ onMounted(() => {
           <p class="mt-1 text-xs leading-relaxed text-slate-500">
             恢复前将自动校验归档安全性与主密钥一致性，原数据备份至 <code>pre_restore_*</code>，恢复后需使用备份中的管理员密码重新登录。
           </p>
-          <div class="mt-3 flex flex-wrap items-center gap-2.5">
+          <div class="mt-3 flex min-w-0 flex-col items-start gap-2.5">
+            <label for="restore-file" class="text-xs font-medium text-slate-700">选择 .tar.gz、.tgz 或 .age 备份</label>
             <input
+              id="restore-file"
               type="file"
-              accept=".tar.gz,.tgz,application/gzip"
-              class="block flex-1 text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-white file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 file:shadow-sm hover:file:bg-slate-100"
+              accept=".tar.gz,.tgz,.age,application/gzip"
+              class="block w-full min-w-0 text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-white file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 file:shadow-sm hover:file:bg-slate-100"
               @change="handleRestoreFileSelect"
             />
+            <label for="restore-pass" class="text-xs font-medium text-slate-700">解密口令（未加密时留空）</label>
+            <input id="restore-pass" v-model="restorePass" type="password" autocomplete="off"
+              class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
             <button
               type="button"
-              :disabled="!restoreFile || restoringBackup"
+              :disabled="!restoreFile || restoringBackup || exportingBackup"
               class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
               @click="requestRestore"
             >
@@ -816,11 +874,11 @@ onMounted(() => {
         </div>
 
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-700">接收端点 URL *</label>
+          <label class="mb-1 block text-xs font-medium text-slate-700">接收端点 URL {{ editingWebhook ? '（留空保留原地址）' : '*' }}</label>
           <input
             v-model="webhookForm.url"
             type="url"
-            placeholder="https://hooks.example.com/notify"
+            :placeholder="editingWebhook?.url || 'https://hooks.example.com/notify'"
             class="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs focus:border-indigo-500 focus:outline-none"
           />
         </div>
@@ -947,7 +1005,7 @@ onMounted(() => {
     <ConfirmDialog
       :open="restoreConfirmOpen"
       title="确认执行备份恢复"
-      :message="`即将从备份文件「${restoreFile?.name || ''}」全量恢复数据库、主密钥与证书。\n当前数据将被移至 pre_restore_* 目录，恢复后需重新登录。确定继续吗？`"
+      :message="`${caddyDrafts.size ? '恢复后未发布的配置草稿也会被清除。' : ''}即将从备份文件「${restoreFile?.name || ''}」全量恢复数据库、主密钥与证书。\n当前数据将被移至 pre_restore_* 目录，恢复后需重新登录。确定继续吗？`"
       confirm-text="确认恢复"
       danger
       :loading="restoringBackup"

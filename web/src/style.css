@@ -47,3 +47,34 @@
   background-color: rgba(239, 68, 68, 0.14);
   border-left: 3px solid #ef4444;
 }
+
+/* Constrain grid items at their layout boundary, not by clipping the page. */
+.grid > *, main, section, article, dl, dd, fieldset, form, input, textarea, select {
+  min-width: 0;
+}
+:where(main, dialog) :where(p, dd, small, code, h1, h2, h3, h4) { overflow-wrap: anywhere; }
+:where(input, select, textarea) { max-width: 100%; }
+input[type='file'] { width: 100%; min-width: 0; }
+dialog.ssl-dialog {
+  margin: 0; padding: 0; border: 0; width: 100%; max-width: none;
+  height: 100dvh; max-height: none; background: transparent; color: inherit;
+}
+dialog.ssl-dialog::backdrop { background: transparent; }
+dialog.ssl-dialog .custom-scrollbar { overscroll-behavior: contain; }
+:focus-visible { outline: 2px solid #4f46e5; outline-offset: 3px; }
+button:focus-visible, a:focus-visible { outline: 2px solid #4f46e5; outline-offset: 2px; }
+.text-slate-400 { color: #55657b; }
+.text-slate-500 { color: #516074; }
+.bg-slate-950 .text-slate-400, .bg-slate-900 .text-slate-400 { color: #a5b4ca; }
+input::placeholder, textarea::placeholder { color: #526178; opacity: 1; }
+@media (max-width: 639px) {
+  .ssl-dialog .px-6 { padding-left: 1rem; padding-right: 1rem; }
+  .ssl-dialog .p-6 { padding: 1rem; }
+  .ssl-dialog .gap-3 { gap: .6rem; }
+  .ssl-dialog .border-t { flex-wrap: wrap; }
+  .ssl-dialog .border-t button { white-space: normal; }
+  input, select, textarea { font-size: max(1rem, 16px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0s !important; animation-duration: .01ms !important; }
+}

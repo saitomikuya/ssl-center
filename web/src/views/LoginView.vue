@@ -60,7 +60,7 @@ async function handleSubmit() {
     }
     showToast('success', '登录成功')
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
-    await router.replace(redirect)
+    await router.replace(redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : '/')
   } catch (err) {
     if (err instanceof ApiError) {
       if (err.code === 'RATE_LIMITED') {
@@ -83,7 +83,7 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
+  <main class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
     <div class="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
       <div class="mb-7 flex flex-col items-center text-center">
         <div class="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-md shadow-indigo-600/20">
@@ -135,7 +135,7 @@ async function handleSubmit() {
         </div>
 
         <div
-          v-if="errorMsg"
+          v-if="errorMsg" role="alert"
           class="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700"
         >
           {{ errorMsg }}
@@ -157,5 +157,5 @@ async function handleSubmit() {
         </button>
       </form>
     </div>
-  </div>
+  </main>
 </template>

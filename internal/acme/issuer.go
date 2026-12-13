@@ -17,6 +17,7 @@ import (
 	"github.com/go-acme/lego/v4/challenge/dns01"
 	"github.com/go-acme/lego/v4/lego"
 
+	"ssl-center/internal/artifacts"
 	"ssl-center/internal/config"
 	appcrypto "ssl-center/internal/crypto"
 	"ssl-center/internal/db"
@@ -111,9 +112,10 @@ type Issuer struct {
 	backoffs      []time.Duration
 	clock         model.Clock
 
-	activeMu sync.Mutex
-	active   map[int64]bool
-	wg       sync.WaitGroup
+	root    context.Context
+	cancel  context.CancelFunc
+	workers chan struct{}
+	wg      sync.WaitGroup
 }
 
 // NewIssuer constructs an Issuer.
@@ -128,6 +130,7 @@ func NewIssuer(
 	notifier model.Notifier,
 	opts ...IssuerOption,
 ) *Issuer {
+	initializeDNS()
 	iss := &Issuer{
 		db:            database,
 		cfg:           cfg,
@@ -146,8 +149,9 @@ func NewIssuer(
 		httpClient: &http.Client{Timeout: 60 * time.Second},
 		backoffs:   append([]time.Duration(nil), DefaultRetryBackoffs...),
 		clock:      realClock{},
-		active:     make(map[int64]bool),
+		workers:    make(chan struct{}, 4),
 	}
+	iss.root, iss.cancel = context.WithCancel(context.Background())
 	iss.orderFn = iss.obtainWithLego
 	for _, opt := range opts {
 		if opt != nil {
@@ -160,38 +164,50 @@ func NewIssuer(
 // StartIssueAsync creates a CertJob immediately and executes issuance in a background goroutine.
 // Enforces a single-flight lock per certID.
 func (i *Issuer) StartIssueAsync(ctx context.Context, certID int64, triggerType string) (*model.CertJob, error) {
-	if _, err := i.db.GetCertificate(ctx, certID); err != nil {
-		return nil, err
+	if !i.db.Traffic.TryRLock() {
+		return nil, db.ErrBusy
 	}
-	if !i.tryAcquire(certID) {
+	release, err := i.db.Operations.Acquire(ctx, "certificate", certID, false)
+	if err != nil {
+		i.db.Traffic.RUnlock()
 		return nil, ErrIssuanceInProgress
 	}
-
+	done := func() { release(); i.db.Traffic.RUnlock() }
+	select {
+	case i.workers <- struct{}{}:
+	default:
+		done()
+		return nil, db.ErrBusy
+	}
 	job, err := i.createInitialJob(ctx, certID, triggerType)
 	if err != nil {
-		i.release(certID)
+		<-i.workers
+		done()
 		return nil, err
 	}
-
+	initial := *job
 	i.wg.Add(1)
 	go func() {
 		defer i.wg.Done()
-		defer i.release(certID)
-		i.executeJob(context.Background(), certID, job)
+		defer done()
+		defer func() { <-i.workers }()
+		i.executeJob(i.root, certID, job)
 	}()
-	return job, nil
+	return &initial, nil
 }
 
-// IssueSync runs certificate issuance synchronously (used by scheduler and tests).
 func (i *Issuer) IssueSync(ctx context.Context, certID int64, triggerType string) (*model.CertJob, error) {
-	if _, err := i.db.GetCertificate(ctx, certID); err != nil {
-		return nil, err
-	}
-	if !i.tryAcquire(certID) {
+	release, err := i.db.Operations.Acquire(ctx, "certificate", certID, false)
+	if err != nil {
 		return nil, ErrIssuanceInProgress
 	}
-	defer i.release(certID)
-
+	defer release()
+	select {
+	case i.workers <- struct{}{}:
+		defer func() { <-i.workers }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	job, err := i.createInitialJob(ctx, certID, triggerType)
 	if err != nil {
 		return nil, err
@@ -200,28 +216,35 @@ func (i *Issuer) IssueSync(ctx context.Context, certID int64, triggerType string
 	return i.db.GetCertJob(context.Background(), job.ID)
 }
 
-// Wait blocks until all in-flight asynchronous issuances finish.
-func (i *Issuer) Wait() {
-	i.wg.Wait()
-}
-
-func (i *Issuer) tryAcquire(certID int64) bool {
-	i.activeMu.Lock()
-	defer i.activeMu.Unlock()
-	if i.active[certID] {
-		return false
-	}
-	i.active[certID] = true
-	return true
-}
-
-func (i *Issuer) release(certID int64) {
-	i.activeMu.Lock()
-	delete(i.active, certID)
-	i.activeMu.Unlock()
-}
+func (i *Issuer) Stop() { i.cancel() }
+func (i *Issuer) Wait() { i.wg.Wait() }
 
 func (i *Issuer) createInitialJob(ctx context.Context, certID int64, triggerType string) (*model.CertJob, error) {
+	cert, err := i.db.GetCertificate(ctx, certID)
+	if err != nil {
+		return nil, err
+	}
+	if triggerType == model.TriggerSchedule || triggerType == model.TriggerRetry {
+		if !cert.AutoRenew || cert.NeedsReview {
+			return nil, db.ErrConflict
+		}
+		now := i.clock.Now()
+		if cert.NextRetryAt != nil && cert.NextRetryAt.After(now) {
+			return nil, db.ErrConflict
+		}
+		if triggerType == model.TriggerRetry && cert.NextRetryAt == nil {
+			return nil, db.ErrConflict
+		}
+		if triggerType == model.TriggerSchedule {
+			settings, err := i.db.GetSettingsDTO(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if !RenewalDue(cert, settings.RenewBeforeDays, now) {
+				return nil, db.ErrConflict
+			}
+		}
+	}
 	if triggerType == "" {
 		triggerType = model.TriggerManual
 	}
@@ -240,6 +263,8 @@ func (i *Issuer) createInitialJob(ctx context.Context, certID int64, triggerType
 }
 
 func (i *Issuer) executeJob(ctx context.Context, certID int64, job *model.CertJob) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
 	tracker := NewStageTracker(i.db, i.broker, i.redactor, job)
 
 	cert, err := i.db.GetCertificate(ctx, certID)
@@ -250,7 +275,14 @@ func (i *Issuer) executeJob(ctx context.Context, certID int64, job *model.CertJo
 
 	prevStatus := cert.Status
 	cert.Status = model.CertStatusIssuing
-	_ = i.db.UpdateCertificate(context.Background(), cert)
+	if job.TriggerType == model.TriggerSchedule && cert.NextRetryAt == nil && cert.RetryCount >= len(i.backoffs) {
+		cert.RetryCount = 0
+	}
+	if err := i.db.UpdateCertificateResult(ctx, cert); err != nil {
+		tracker.Fail("无法标记签发任务，未提交订单")
+		return
+	}
+	previous := *cert
 
 	failJob := func(err error) {
 		errMsg := err.Error()
@@ -259,7 +291,10 @@ func (i *Issuer) executeJob(ctx context.Context, certID int64, job *model.CertJo
 		}
 		tracker.Logf("Issuance failed: %s", errMsg)
 		tracker.Fail(errMsg)
-		i.recordFailure(context.Background(), cert, prevStatus, job.TriggerType, errMsg)
+		if ctx.Err() != nil {
+			previous.NeedsReview = true
+		}
+		i.recordFailure(context.Background(), &previous, prevStatus, job.TriggerType, errMsg)
 	}
 
 	domains, err := buildDomainList(cert)
@@ -288,8 +323,15 @@ func (i *Issuer) executeJob(ctx context.Context, certID int64, job *model.CertJo
 		return
 	}
 
+	unlockZone, err := i.reserveZones(ctx, domains, cert.ZoneOverride)
+	if err != nil {
+		failJob(err)
+		return
+	}
 	obsProvider := NewObservableDNSProvider(dnsProvider, tracker, i.propCfg)
+	obsProvider.ctx = ctx
 	res, err := i.orderFn(ctx, ca, user, domains, keyType, obsProvider, tracker)
+	unlockZone()
 	if err != nil {
 		failJob(fmt.Errorf("ACME order failed: %w", err))
 		return
@@ -301,8 +343,33 @@ func (i *Issuer) executeJob(ctx context.Context, certID int64, job *model.CertJo
 
 	// Stage 5: Save certificate artifacts atomically.
 	tracker.EnterStage(model.StageSaveCert, "Persisting certificate PEM artifacts")
-	certDir := i.cfg.CertDir(cert.ID)
+	i.db.Artifacts.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			i.db.Artifacts.Unlock()
+		}
+	}()
+	certRoot := i.cfg.CertDir(cert.ID)
+	if err := os.MkdirAll(certRoot, 0700); err != nil {
+		failJob(err)
+		return
+	}
+	certDir, err := os.MkdirTemp(certRoot, "v-")
+	if err != nil {
+		failJob(err)
+		return
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(certDir)
+		}
+	}()
 	meta, err := saveCertificateFiles(certDir, res)
+	if err == nil {
+		err = artifacts.Finalize(certDir)
+	}
 	if err != nil {
 		failJob(fmt.Errorf("save certificate files: %w", err))
 		return
@@ -337,10 +404,17 @@ func (i *Issuer) executeJob(ctx context.Context, certID int64, job *model.CertJo
 	cert.LastExpiringNotifiedAt = nil
 	cert.CertDir = certDir
 
-	if err := i.db.UpdateCertificate(context.Background(), cert); err != nil {
+	cert.NeedsReview = false
+	if err := i.db.UpdateCertificateResult(context.Background(), cert); err != nil {
 		failJob(fmt.Errorf("update certificate metadata: %w", err))
 		return
 	}
+	committed = true
+	if err := artifacts.Collect(i.cfg, cert); err != nil {
+		i.recordAudit(context.Background(), "cert.cleanup_failed", model.AuditLevelWarn, cert.ID, cert.Domain, "旧版文件清理失败，将在下次启动时重试")
+	}
+	i.db.Artifacts.Unlock()
+	locked = false
 	tracker.CompleteStage(model.StageSaveCert, "Certificate artifacts saved")
 
 	// Stage 6: Trigger deployment fanout.
@@ -382,7 +456,13 @@ func (i *Issuer) obtainWithLego(
 	cfg.UserAgent = "ssl-center/1.0"
 	cfg.Certificate.KeyType = keyType
 	if i.httpClient != nil {
-		cfg.HTTPClient = i.httpClient
+		client := *i.httpClient
+		base := client.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		client.Transport = orderTransport{ctx: ctx, base: base}
+		cfg.HTTPClient = &client
 	}
 
 	client, err := lego.NewClient(cfg)
@@ -391,8 +471,7 @@ func (i *Issuer) obtainWithLego(
 	}
 
 	opts := []dns01.ChallengeOption{
-		dns01.AddRecursiveNameservers(obsProvider.propCfg.RecursiveResolvers),
-		dns01.AddDNSTimeout(obsProvider.propCfg.Timeout),
+
 		dns01.WrapPreCheck(obsProvider.PreCheck),
 	}
 	// lego checks authoritative NS propagation by default; do not enable
@@ -407,25 +486,23 @@ func (i *Issuer) obtainWithLego(
 		return nil, fmt.Errorf("set DNS-01 provider: %w", err)
 	}
 
-	type obtainResult struct {
-		res *certificate.Resource
-		err error
+	// Keep the order registered through lego's deferred TXT cleanup.
+	if provider, ok := obsProvider.inner.(DNSProvider); ok {
+		zones, err := provider.ListZones(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("检查 DNS Zone: %w", err)
+		}
+		for _, domain := range domains {
+			if _, err := MatchZone(domain, zones, ""); err != nil {
+				// Delegated ACME challenges may live in another zone.
+				name := dns01.GetChallengeInfo(strings.TrimPrefix(domain, "*."), "preflight").EffectiveFQDN
+				if _, err := MatchZone(name, zones, ""); err != nil {
+					return nil, fmt.Errorf("DNS 凭据无法管理 %s 的验证记录", domain)
+				}
+			}
+		}
 	}
-	ch := make(chan obtainResult, 1)
-	go func() {
-		res, err := client.Certificate.Obtain(certificate.ObtainRequest{
-			Domains: domains,
-			Bundle:  true,
-		})
-		ch <- obtainResult{res: res, err: err}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case out := <-ch:
-		return out.res, out.err
-	}
+	return client.Certificate.Obtain(certificate.ObtainRequest{Domains: domains, Bundle: true})
 }
 
 func (i *Issuer) recordFailure(ctx context.Context, cert *model.Certificate, prevStatus, triggerType, errMsg string) {
@@ -452,7 +529,12 @@ func (i *Issuer) recordFailure(ctx context.Context, cert *model.Certificate, pre
 		}
 	}
 
-	_ = i.db.UpdateCertificate(ctx, cert)
+	if cert.NeedsReview {
+		cert.NextRetryAt = nil
+	}
+	if err := i.db.UpdateCertificateResult(ctx, cert); err != nil {
+		_ = i.db.MarkCertificateReview(ctx, cert.ID, "签发状态写入失败，请核实订单")
+	}
 
 	i.recordAudit(ctx, "cert.issue_failed", model.AuditLevelError, cert.ID, cert.Domain,
 		fmt.Sprintf("Certificate issuance failed for %s: %s", cert.Domain, errMsg))
@@ -502,6 +584,9 @@ func saveCertificateFiles(certDir string, res *certificate.Resource) (*parsedCer
 		return nil, fmt.Errorf("create cert dir %s: %w", certDir, err)
 	}
 
+	if _, err := artifacts.Validate(res.Certificate, res.PrivateKey, ""); err != nil {
+		return nil, err
+	}
 	certs, err := certcrypto.ParsePEMBundle(res.Certificate)
 	if err != nil {
 		return nil, fmt.Errorf("parse issued certificate PEM bundle: %w", err)
@@ -608,10 +693,7 @@ func CleanupCertDir(cfg *config.Config, cert *model.Certificate) {
 		return
 	}
 	if cfg != nil && cert.ID > 0 {
-		_ = os.RemoveAll(cfg.CertDir(cert.ID))
-	}
-	if cert.CertDir != "" {
-		_ = os.RemoveAll(cert.CertDir)
+		_ = artifacts.Remove(cfg, cert.ID)
 	}
 }
 

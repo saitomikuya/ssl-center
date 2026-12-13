@@ -276,6 +276,10 @@ func (t *Transport) writeSSHFileAtomic(ctx context.Context, host *model.Host, fi
 	if err != nil {
 		return t.redactErr(fmt.Errorf("sftp create temp file %s: %w", tmpPath, err))
 	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return t.redactErr(err)
+	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		return t.redactErr(fmt.Errorf("sftp write temp file %s: %w", tmpPath, err))
@@ -296,15 +300,12 @@ func (t *Transport) writeSSHFileAtomic(ctx context.Context, host *model.Host, fi
 		if !isUnsupportedSFTPOp(err) {
 			return t.redactErr(fmt.Errorf("sftp posix-rename %s -> %s: %w", tmpPath, clean, err))
 		}
-		if t.logger != nil {
-			t.logger.Warn("sftp posix-rename unsupported, falling back to remove+rename",
-				"host_id", host.ID, "host", host.Host, "target", clean, "error", t.redact(err.Error()))
+		// Ordinary SFTP rename is safe only for a new destination.
+		if _, statErr := sc.Lstat(clean); !errors.Is(statErr, os.ErrNotExist) {
+			return errors.New("SFTP server cannot safely replace an existing file (posix-rename required)")
 		}
-		if renErr := sc.Rename(tmpPath, clean); renErr != nil {
-			_ = sc.Remove(clean)
-			if renErr2 := sc.Rename(tmpPath, clean); renErr2 != nil {
-				return t.redactErr(fmt.Errorf("sftp fallback remove+rename %s -> %s: %w", tmpPath, clean, renErr2))
-			}
+		if err := sc.Rename(tmpPath, clean); err != nil {
+			return t.redactErr(fmt.Errorf("sftp rename: %w", err))
 		}
 	}
 

@@ -2,7 +2,7 @@ BINARY := bin/ssl-center
 IMAGE ?= saitomikuya/ssl-center:latest
 PLATFORMS ?= linux/amd64,linux/arm64
 
-.PHONY: web build test vet docker docker-buildx docker-push clean
+.PHONY: web build test vet release-test docker docker-buildx docker-push clean
 
 web:
 	cd web && npm ci && npm run type-check && npm run build
@@ -10,10 +10,13 @@ web:
 build: web
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/server
 
-test:
+test: web
 	go test -count=1 -v -race ./...
 
-vet:
+release-test: web
+	SSL_CENTER_RELEASE_TESTS=1 go test -count=1 -v -timeout=15m ./scripts
+
+vet: web
 	go vet ./...
 
 docker:

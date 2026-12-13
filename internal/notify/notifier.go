@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -24,9 +25,9 @@ const (
 	AADWebhookHeaders = "webhooks:headers_enc"
 	AADWebhookSecret  = "webhooks:secret_enc"
 
-	defaultHTTPTimeout    = 10 * time.Second
-	maxAttempts           = 3
-	maxResponseReadBytes  = 4096
+	defaultHTTPTimeout   = 10 * time.Second
+	maxAttempts          = 3
+	maxResponseReadBytes = 4096
 )
 
 var defaultRetryDelays = []time.Duration{
@@ -66,6 +67,7 @@ func WithClock(clock func() time.Time) Option {
 // WebhookNotifier implements model.Notifier by dispatching signed JSON webhook payloads
 // with encrypted custom headers and exponential-style retry backoff.
 type WebhookNotifier struct {
+	wake        chan struct{}
 	db          *db.DB
 	cipher      *crypto.Cipher
 	redactor    *crypto.SecretRedactor
@@ -80,7 +82,7 @@ func NewWebhookNotifier(database *db.DB, cipher *crypto.Cipher, redactor *crypto
 		db:          database,
 		cipher:      cipher,
 		redactor:    redactor,
-		client:      &http.Client{Timeout: defaultHTTPTimeout},
+		client:      &http.Client{Timeout: defaultHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		retryDelays: append([]time.Duration(nil), defaultRetryDelays...),
 		clock:       func() time.Time { return time.Now().UTC() },
 	}
@@ -112,12 +114,15 @@ func (n *WebhookNotifier) Emit(ctx context.Context, event model.WebhookEvent) er
 		return nil
 	}
 
+	if event.EventID == "" {
+		event.EventID = rand.Text()
+	}
 	payload := model.WebhookPayload{
-		Event:       event.Event,
+		EventID: event.EventID, Event: event.Event,
 		Timestamp:   n.clock().UTC(),
 		Level:       event.Level,
-		Title:       event.Title,
-		Message:     event.Message,
+		Title:       n.redact(event.Title),
+		Message:     n.redact(event.Message),
 		Certificate: event.Certificate,
 		Host:        event.Host,
 		Deployment:  event.Deployment,
@@ -133,6 +138,9 @@ func (n *WebhookNotifier) Emit(ctx context.Context, event model.WebhookEvent) er
 		return fmt.Errorf("marshal webhook payload: %w", err)
 	}
 
+	if n.wake != nil {
+		return n.queue(ctx, webhooks, payload, body)
+	}
 	var (
 		wg   sync.WaitGroup
 		mu   sync.Mutex
@@ -191,7 +199,7 @@ func (n *WebhookNotifier) SendTestWithStatus(ctx context.Context, webhookID int6
 	return n.deliver(ctx, wh, body)
 }
 
-func (n *WebhookNotifier) deliver(ctx context.Context, wh *model.Webhook, body []byte) (int, error) {
+func (n *WebhookNotifier) deliver(ctx context.Context, wh *model.Webhook, body []byte, eventID ...string) (int, error) {
 	headers, err := n.decryptHeaders(wh.HeadersEnc)
 	if err != nil {
 		errMsg := n.redact(fmt.Sprintf("decrypt webhook headers: %v", err))
@@ -218,7 +226,11 @@ func (n *WebhookNotifier) deliver(ctx context.Context, wh *model.Webhook, body [
 		finalCode int
 	)
 
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	attempts := maxAttempts
+	if len(eventID) > 0 {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			delay := n.retryDelay(attempt - 1)
 			if delay > 0 {
@@ -248,6 +260,9 @@ func (n *WebhookNotifier) deliver(ctx context.Context, wh *model.Webhook, body [
 		}
 		if req.Header.Get("User-Agent") == "" {
 			req.Header.Set("User-Agent", "ssl-center-webhook/1.0")
+		}
+		if len(eventID) > 0 {
+			req.Header.Set("X-Webhook-Event-ID", eventID[0])
 		}
 		if signature != "" {
 			req.Header.Set("X-Webhook-Signature", signature)
@@ -287,7 +302,7 @@ func (n *WebhookNotifier) deliver(ctx context.Context, wh *model.Webhook, body [
 done:
 	var errMsg string
 	if lastErr != nil {
-		errMsg = n.redact(lastErr.Error())
+		errMsg = strings.ReplaceAll(n.redact(lastErr.Error()), wh.URL, "[webhook]")
 		lastErr = errors.New(errMsg)
 	}
 	_ = n.db.UpdateWebhookDeliveryResult(ctx, wh.ID, lastCode, errMsg, n.clock().UTC())

@@ -29,7 +29,7 @@ const levelFilter = ref<'all' | 'info' | 'warn' | 'error'>('all')
 
 const CHECKLIST_STORAGE_KEY = 'ssl_center_checklist_collapsed'
 const checklistCollapsed = ref(localStorage.getItem(CHECKLIST_STORAGE_KEY) === 'true')
-const checklistUserToggled = ref(false)
+const checklistUserToggled = ref(localStorage.getItem(CHECKLIST_STORAGE_KEY) !== null)
 
 function toggleChecklist() {
   checklistUserToggled.value = true
@@ -82,14 +82,36 @@ const deploySuccessRate = computed<number | null>(() => {
   )
 })
 
-const filteredEvents = computed(() => {
-  const events = data.value?.recent_events || []
-  if (levelFilter.value === 'all') return events
-  return events.filter((e) => e.level === levelFilter.value)
+const actions = computed(() => {
+  const a = data.value?.attention
+  if (!a) return []
+  const stats = data.value!.deployment_stats
+  return [
+    { name: '中断待核对', count: a.review, link: '/certificates?filter=review', urgent: true },
+    { name: '指纹偏差', count: a.stale, link: '/certificates?filter=stale', urgent: true },
+    { name: '投递失败', count: a.delivery_failures, link: '/settings?failed=1#deliveries', urgent: true },
+    { name: '待重试', count: a.retries, link: '/certificates?filter=retry', urgent: true },
+    { name: '下次巡检下单', count: a.due, link: '/certificates?filter=due', urgent: false },
+    { name: '未验证目标', count: stats.total - stats.success, link: '/certificates?filter=sync', urgent: false },
+  ]
 })
-
+function localTime(iso: string) {
+  if (!iso) return '暂无记录'
+  try {
+    return new Date(iso).toLocaleString('zh-CN', { timeZone: data.value?.attention.timezone, hour12: false })
+  } catch { return formatDateTime(iso) }
+}
+const targetFilter = ref('')
+const expanded = ref(false)
+const targets: Record<string,string> = { certificate:'证书', host:'主机', deployment:'部署', ca_account:'CA 账户',
+  dns_credential:'DNS 凭据', webhook:'通知', system:'系统', settings:'设置', auth:'登录', caddy:'Caddy' }
+const targetOptions = computed(() => [...new Set(data.value?.recent_events.map(e => e.target_type).filter(Boolean))])
+const scopedEvents = computed(() => (data.value?.recent_events || []).filter(e =>
+  !targetFilter.value || e.target_type === targetFilter.value))
+const filteredEvents = computed(() => scopedEvents.value.filter(e =>
+  levelFilter.value === 'all' || e.level === levelFilter.value))
 const levelCounts = computed(() => {
-  const events = data.value?.recent_events || []
+  const events = scopedEvents.value
   return {
     all: events.length,
     info: events.filter((e) => e.level === 'info').length,
@@ -136,12 +158,43 @@ const EVENT_TYPE_LABELS: Record<string, string> = {
   'webhook.deleted': '删除 Webhook',
   'settings.updated': '更新系统设置',
   'settings.logs_pruned': '清理历史日志',
+  'deployment.recovered': '已恢复部署文件',
+  'cert.cleanup_failed': '证书清理待重试',
+  'system.backup_exported': '导出备份',
+  'system.backup_restored': '恢复备份',
   'backup.exported': '导出备份',
   'backup.restored': '恢复备份',
 }
 
 function formatEventType(ev: AuditEvent): string {
   return EVENT_TYPE_LABELS[ev.event_type] || ev.event_type
+}
+
+// Translate common legacy summaries while preserving details in audit data.
+const auditSummary: Record<string, string> = {
+  'Administrator logged in': '管理员登录成功',
+  'Administrator login failed': '管理员登录失败',
+  'Administrator password changed': '已修改管理员密码',
+  'Updated system settings': '系统设置已保存',
+  'Pruned historical logs': '已按保留策略清理历史记录',
+  'Caddy reloaded successfully': '已重载当前配置',
+  'Caddy reload failed': '重载失败，请核对配置与容器日志',
+  'Host created': '已添加主机',
+  'Host updated': '主机设置已保存',
+  'Host deleted': '已删除主机',
+  'SSH host key fingerprint reset': '主机指纹已重置，请核对下次连接的指纹',
+  'Deployment target created': '已添加部署目标',
+  'Deployment target updated': '已保存部署设置',
+  'Deployment target deleted': '已移除部署目标',
+  'Restored previous deployment files': '旧文件已恢复，请核对后重新推送',
+}
+
+function eventSummary(ev: AuditEvent) {
+  return auditSummary[ev.message] ?? ev.message
+    .replace(/^Issued certificate for /, '已签发证书 ')
+    .replace(/ \(fingerprint ([a-f0-9]+)\)$/, '（指纹 $1）')
+    .replace(/^Certificate issuance failed for /, '签发失败 ')
+    .replace(/^System restored from backup \(pre-restore saved at (.+)\)$/, '已恢复备份，原数据保存在 $1')
 }
 
 function getAuditTargetRoute(ev: AuditEvent) {
@@ -188,7 +241,7 @@ function handleAuditClick(ev: AuditEvent) {
       <div>
         <h1 class="text-2xl font-bold tracking-tight text-slate-900">运维概览</h1>
         <p class="mt-1 text-sm text-slate-500">
-          全局证书健康状态、主机连通性与部署同步实时总览
+          证书续期、部署验证与主机状态
         </p>
       </div>
       <button
@@ -209,6 +262,30 @@ function handleAuditClick(ev: AuditEvent) {
       {{ errorMsg }}
     </div>
 
+    <section v-if="data?.attention" class="space-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="font-semibold text-slate-900">巡检与待办</h2>
+        <span class="text-xs text-slate-600">更新于 {{ localTime(data.attention.as_of) }} · {{ data.attention.timezone }}</span>
+      </div>
+      <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
+        <router-link v-for="a in actions" :key="a.name" :to="a.link"
+          class="group rounded-lg border p-3 transition hover:border-indigo-400"
+          :class="a.count && a.urgent ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-slate-100 bg-slate-50 text-slate-700'">
+          <span class="flex items-start justify-between gap-1 text-xs font-medium">{{ a.name }}
+            <ArrowRight class="h-3.5 w-3.5 shrink-0 group-hover:text-indigo-700" />
+          </span>
+          <strong class="mt-2 block text-2xl tabular-nums">{{ a.count }}</strong>
+        </router-link>
+      </div>
+      <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-600">
+        <span>上次完成 {{ localTime(data.attention.last_inspection) }}</span>
+        <span>下次计划 {{ localTime(data.attention.next_inspection) }}</span>
+        <router-link v-if="!data.attention.has_alerts" to="/settings#webhooks" class="inline-flex items-center gap-1 font-medium text-amber-800">
+          <AlertTriangle class="h-4 w-4" /> 未启用告警，前往配置
+        </router-link>
+      </div>
+    </section>
+
     <!-- Collapsible Onboarding Checklist -->
     <section
       v-if="checklistItems.length > 0"
@@ -225,7 +302,7 @@ function handleAuditClick(ev: AuditEvent) {
           </span>
           <div>
             <div class="flex items-center gap-2">
-              <h2 class="text-sm font-semibold text-slate-900">配置引导 Checklist</h2>
+              <h2 class="text-sm font-semibold text-slate-900">配置引导</h2>
               <span
                 class="rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums"
                 :class="
@@ -241,7 +318,7 @@ function handleAuditClick(ev: AuditEvent) {
           </div>
         </div>
         <div class="flex items-center gap-2 text-xs font-medium text-slate-500">
-          <span>{{ checklistCollapsed ? '展开' : '收起' }}</span>
+          <span class="shrink-0 whitespace-nowrap">{{ checklistCollapsed ? '展开' : '收起' }}</span>
           <ChevronDown v-if="checklistCollapsed" class="h-4 w-4" />
           <ChevronUp v-else class="h-4 w-4" />
         </div>
@@ -322,7 +399,7 @@ function handleAuditClick(ev: AuditEvent) {
         </div>
         <div class="mt-4 flex flex-wrap gap-2 text-xs tabular-nums">
           <span class="rounded-md bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
-            在线 {{ data.host_stats.reachable }}
+            24 小时内连通 {{ data.host_stats.reachable }}
           </span>
           <span class="rounded-md bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700">
             Caddy 运行 {{ data.host_stats.caddy_running }}
@@ -331,7 +408,7 @@ function handleAuditClick(ev: AuditEvent) {
             v-if="data.host_stats.unreachable > 0"
             class="rounded-md bg-rose-50 px-2 py-0.5 font-medium text-rose-700"
           >
-            离线 {{ data.host_stats.unreachable }}
+            上次失败 {{ data.host_stats.unreachable }}
           </span>
         </div>
       </router-link>
@@ -342,7 +419,7 @@ function handleAuditClick(ev: AuditEvent) {
         class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm transition hover:border-indigo-200"
       >
         <div class="flex items-center justify-between">
-          <span class="text-sm font-medium text-slate-500">部署目标</span>
+          <span class="text-sm font-medium text-slate-500">已启用部署目标</span>
           <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600">
             <Activity class="h-5 w-5" />
           </div>
@@ -353,7 +430,7 @@ function handleAuditClick(ev: AuditEvent) {
         </div>
         <div class="mt-4 flex flex-wrap gap-2 text-xs tabular-nums">
           <span class="rounded-md bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
-            成功 {{ data.deployment_stats.success }}
+            已验证 {{ data.deployment_stats.success }}
           </span>
           <span
             class="rounded-md px-2 py-0.5 font-medium"
@@ -366,15 +443,15 @@ function handleAuditClick(ev: AuditEvent) {
             失败 {{ data.deployment_stats.failed }}
           </span>
           <span class="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-600">
-            待推送 {{ data.deployment_stats.pending }}
+            未验证 {{ data.deployment_stats.pending }}
           </span>
         </div>
       </router-link>
 
       <!-- Sync Overview -->
-      <div class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+      <router-link to="/certificates?filter=sync" class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm transition hover:border-indigo-200">
         <div class="flex items-center justify-between">
-          <span class="text-sm font-medium text-slate-500">部署同步率</span>
+          <span class="text-sm font-medium text-slate-500">指纹验证率</span>
           <div
             class="flex h-9 w-9 items-center justify-center rounded-lg"
             :class="
@@ -392,7 +469,7 @@ function handleAuditClick(ev: AuditEvent) {
             {{ deploySuccessRate === null ? '—' : `${deploySuccessRate}%` }}
           </span>
           <span class="text-xs text-slate-500">
-            {{ deploySuccessRate === null ? '暂无部署目标' : '目标已同步' }}
+            {{ deploySuccessRate === null ? '暂无部署目标' : '启用目标已验证' }}
           </span>
         </div>
         <div class="mt-4">
@@ -414,7 +491,7 @@ function handleAuditClick(ev: AuditEvent) {
             <span>失败目标: {{ data.deployment_stats.failed }}</span>
           </div>
         </div>
-      </div>
+      </router-link>
     </div>
 
     <!-- Audit Event Stream -->
@@ -425,7 +502,11 @@ function handleAuditClick(ev: AuditEvent) {
           <p class="text-xs text-slate-500">最近 30 条签发、部署、Caddy 变更与安全审计记录</p>
         </div>
 
-        <div class="flex items-center gap-1 rounded-lg bg-slate-100 p-1 text-xs font-medium">
+        <select v-model="targetFilter" aria-label="筛选审计对象" class="rounded-lg border border-slate-300 px-2 py-1.5 text-sm" @change="expanded = false">
+          <option value="">全部对象</option>
+          <option v-for="type in targetOptions" :key="type" :value="type">{{ targets[type] || type }}</option>
+        </select>
+        <div class="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 text-xs font-medium">
           <button
             v-for="lv in [
               { id: 'all', label: '全部' },
@@ -441,7 +522,7 @@ function handleAuditClick(ev: AuditEvent) {
                 ? 'bg-white text-slate-900 shadow-sm'
                 : 'text-slate-600 hover:text-slate-900'
             "
-            @click="levelFilter = lv.id"
+            :aria-pressed="levelFilter === lv.id" @click="levelFilter = lv.id; expanded = false"
           >
             <span>{{ lv.label }}</span>
             <span class="text-[11px] text-slate-400 tabular-nums">{{ levelCounts[lv.id] }}</span>
@@ -457,7 +538,9 @@ function handleAuditClick(ev: AuditEvent) {
       </div>
       <div v-else class="divide-y divide-slate-100">
         <div
-          v-for="ev in filteredEvents"
+          v-for="ev in expanded ? filteredEvents : filteredEvents.slice(0, 5)"
+          :role="getAuditTargetRoute(ev) ? 'link' : undefined" :tabindex="getAuditTargetRoute(ev) ? 0 : undefined"
+          @keydown.enter="handleAuditClick(ev)"
           :key="ev.id"
           class="flex flex-col gap-2 px-5 py-3.5 transition sm:flex-row sm:items-center sm:justify-between"
           :class="getAuditTargetRoute(ev) ? 'cursor-pointer hover:bg-indigo-50/40' : 'hover:bg-slate-50/80'"
@@ -480,7 +563,7 @@ function handleAuditClick(ev: AuditEvent) {
                 class="h-3 w-3 text-slate-400"
               />
             </div>
-            <p class="text-sm text-slate-600 break-words">{{ ev.message }}</p>
+            <p class="text-sm text-slate-600 break-words">{{ eventSummary(ev) }}</p>
           </div>
 
           <div class="shrink-0 text-left text-xs text-slate-400 sm:text-right">
@@ -493,6 +576,9 @@ function handleAuditClick(ev: AuditEvent) {
             </div>
           </div>
         </div>
+        <button v-if="filteredEvents.length > 5" type="button" class="w-full p-3 text-sm font-medium text-indigo-700" @click="expanded = !expanded">
+          {{ expanded ? '收起' : `查看全部 ${filteredEvents.length} 条事件` }}
+        </button>
       </div>
     </section>
   </div>

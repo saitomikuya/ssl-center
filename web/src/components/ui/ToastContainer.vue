@@ -1,13 +1,15 @@
 <script setup lang="ts">
+import { toastTarget } from './useDialog'
 import { dismissToast, toastState } from '@/stores/toast'
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-vue-next'
 </script>
 
 <template>
-  <div class="pointer-events-none fixed right-4 top-4 z-[100] flex w-full max-w-sm flex-col gap-2.5">
+  <Teleport :to="toastTarget || 'body'">
+  <div aria-live="polite" aria-relevant="additions" class="pointer-events-none fixed right-4 top-4 z-[100] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2.5">
     <div
       v-for="item in toastState.items"
-      :key="item.id"
+      :key="item.id" :role="item.type === 'error' ? 'alert' : 'status'"
       class="pointer-events-auto flex items-start gap-3 rounded-xl border bg-white p-3.5 shadow-lg transition-all"
       :class="{
         'border-emerald-200': item.type === 'success',
@@ -27,7 +29,7 @@ import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-vue-ne
       </div>
 
       <button
-        type="button"
+        type="button" aria-label="关闭提示"
         class="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
         @click="dismissToast(item.id)"
       >
@@ -35,4 +37,5 @@ import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-vue-ne
       </button>
     </div>
   </div>
+  </Teleport>
 </template>

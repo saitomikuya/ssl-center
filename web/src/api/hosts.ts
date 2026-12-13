@@ -63,6 +63,6 @@ export function resetHostKey(id: number) {
   })
 }
 
-export function listHostDeployments(id: number) {
-  return apiRequest<DeploymentDTO[]>(`/hosts/${id}/deployments`)
+export function listHostDeployments(id: number, signal?: AbortSignal) {
+  return apiRequest<DeploymentDTO[]>(`/hosts/${id}/deployments`, { signal })
 }

@@ -735,3 +735,9 @@ func (s *DNSService) recordAudit(ctx context.Context, evtType, level string, id 
 		ActorIP:    actorIP,
 	})
 }
+
+func (s *DNSService) ClearZoneCache() {
+	s.zoneCacheMu.Lock()
+	defer s.zoneCacheMu.Unlock()
+	clear(s.zoneCache)
+}

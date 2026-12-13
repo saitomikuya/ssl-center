@@ -2,11 +2,15 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net/http"
 	pathpkg "path"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -49,20 +53,60 @@ func NewRouter(deps RouterDeps) http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(Recoverer(deps.Redactor, deps.Logger))
+	r.Use(restrictProxyHeaders(deps.Config))
 	r.Use(RequestLogger(deps.Redactor, deps.Logger))
 	r.Use(GzipMiddleware())
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			if !isAPIPath(p) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store, private")
+			if p == "/api/v1/health" || p == "/api/v1/ready" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if deps.DB.Blocked() || deps.Maint != nil && deps.Maint.IsActive() {
+				Fail(w, 503, CodeMaintenanceInProgress, "系统正在维护，请稍后重试", nil)
+				return
+			}
+			if p != "/api/v1/backup/restore" {
+				if !deps.DB.Traffic.TryRLock() {
+					Fail(w, 503, CodeMaintenanceInProgress, "系统正在维护", nil)
+					return
+				}
+				defer deps.DB.Traffic.RUnlock()
+				if deps.Maint != nil && deps.Maint.IsActive() {
+					Fail(w, 503, CodeMaintenanceInProgress, "系统正在维护", nil)
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	if deps.Maint != nil {
+		if b, ok := deps.Broker.(*CertJobBrokerImpl); ok {
+			deps.Maint.RegisterSchedulerHook(b.Disconnect, nil)
+		}
+	}
 	if deps.Maint != nil {
 		r.Use(deps.Maint.Middleware())
 	}
 
 	authHandler := NewAuthHandler(deps.Auth, deps.Config)
 	dashHandler := NewDashboardHandler(deps.DB)
+	if deps.Config != nil {
+		dashHandler.loc = deps.Config.Location()
+	}
 	caHandler := NewCAHandler(deps.CAService)
 	dnsHandler := NewDNSHandler(deps.DNSService)
 	certHandler := NewCertHandler(deps.DB, deps.Config, deps.Issuer)
 	sseHandler := NewSSEHandler(deps.DB, deps.Broker)
 	hostHandler := NewHostHandler(deps.DB, deps.Cipher, deps.Redactor, deps.Transport)
 	deployHandler := NewDeployHandler(deps.DB, deps.DeployEngine)
+	deployHandler.redactor = deps.Redactor
 	caddyHandler := NewCaddyHandler(deps.CaddyManager)
 	webhookHandler := NewWebhookHandler(deps.DB, deps.Cipher, deps.Redactor, deps.Notifier)
 	settingsHandler := NewSettingsHandler(deps.DB, deps.Scheduler, deps.PruneTrigger)
@@ -76,6 +120,15 @@ func NewRouter(deps RouterDeps) http.Handler {
 	r.Route("/api/v1", func(apiRouter chi.Router) {
 		// Public endpoints
 		apiRouter.Get("/health", authHandler.Health)
+		apiRouter.Get("/ready", func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if deps.Maint != nil && deps.Maint.IsActive() || !deps.DB.Ready(ctx) {
+				Fail(w, 503, CodeMaintenanceInProgress, "not ready", nil)
+				return
+			}
+			OK(w, map[string]bool{"ready": true})
+		})
 		apiRouter.Post("/auth/login", authHandler.Login)
 
 		// Authenticated endpoints
@@ -122,6 +175,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 				cr.Delete("/{id}", certHandler.Delete)
 				cr.Post("/{id}/issue", certHandler.Issue)
 				cr.Get("/{id}/jobs", certHandler.ListJobs)
+				cr.Get("/{id}/renewal-info", certHandler.RenewalInfo)
 				cr.Post("/{id}/pem", certHandler.GetPEM)
 				cr.Get("/{id}/bundle.zip", certHandler.DownloadBundle)
 				cr.Get("/{id}/deployments", deployHandler.ListCertDeployments)
@@ -164,18 +218,45 @@ func NewRouter(deps RouterDeps) http.Handler {
 				dr.Put("/", deployHandler.UpdateDeployment)
 				dr.Delete("/", deployHandler.DeleteDeployment)
 				dr.Post("/push", deployHandler.PushDeployment)
+				dr.Post("/recover", deployHandler.RecoverDeployment)
 				dr.Get("/logs", deployHandler.ListDeploymentLogs)
+				dr.Get("/logs/{logId}", deployHandler.GetDeploymentLog)
 			})
 
 			// Webhooks
 			pr.Route("/webhooks", func(wr chi.Router) {
 				wr.Get("/", webhookHandler.List)
+				wr.Get("/deliveries", func(w http.ResponseWriter, r *http.Request) {
+					items, err := deps.DB.RecentDeliveries(r.Context(), r.URL.Query().Get("failed") == "1")
+					if err != nil {
+						MapDBError(w, err)
+						return
+					}
+					OK(w, items)
+				})
 				wr.Post("/", webhookHandler.Create)
 				wr.Put("/{id}", webhookHandler.Update)
 				wr.Delete("/{id}", webhookHandler.Delete)
 				wr.Post("/{id}/test", webhookHandler.Test)
 			})
 
+			pr.Get("/settings/paths", func(w http.ResponseWriter, r *http.Request) {
+				before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+				paths, err := deps.DB.ExternalPaths(r.Context(), max(0, before))
+				if err != nil {
+					MapDBError(w, err)
+					return
+				}
+				OK(w, paths)
+			})
+			pr.Get("/settings/storage", func(w http.ResponseWriter, r *http.Request) {
+				data, err := deps.DB.Storage(r.Context())
+				if err != nil {
+					MapDBError(w, err)
+					return
+				}
+				OK(w, data)
+			})
 			// Settings & Log Maintenance
 			pr.Route("/settings", func(sr chi.Router) {
 				sr.Get("/", settingsHandler.Get)
@@ -242,12 +323,25 @@ func newSPAHandler(webFS fs.FS) http.Handler {
 			if info, err := fs.Stat(webFS, clean); err == nil && !info.IsDir() {
 				if strings.HasPrefix(clean, "assets/") {
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					w.Header().Set("Vary", "Accept-Encoding")
+					if r.Header.Get("Range") == "" && acceptsGzip(r) {
+						if pre, err := fs.Stat(webFS, clean+".gz"); err == nil && !pre.IsDir() {
+							w.Header().Set("Content-Type", mime.TypeByExtension(pathpkg.Ext(clean)))
+							w.Header().Set("Content-Encoding", "gzip")
+							http.ServeFileFS(w, r, webFS, clean+".gz")
+							return
+						}
+					}
 				}
 				http.ServeFileFS(w, r, webFS, clean)
 				return
 			}
 		}
 
+		if strings.HasPrefix(clean, "assets/") {
+			http.NotFound(w, r)
+			return
+		}
 		indexBytes, err := fs.ReadFile(webFS, "index.html")
 		if err != nil {
 			http.Error(w, "Frontend assets not available", http.StatusInternalServerError)

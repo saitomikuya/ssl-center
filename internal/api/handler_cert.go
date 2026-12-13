@@ -10,9 +10,11 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"ssl-center/internal/artifacts"
 
 	"ssl-center/internal/acme"
 	"ssl-center/internal/config"
@@ -39,51 +41,10 @@ func NewCertHandler(database *db.DB, cfg *config.Config, issuer *acme.Issuer) *C
 // List handles GET /api/v1/certificates.
 func (h *CertHandler) List(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	certs, err := h.db.ListCertificates(ctx)
+	out, err := h.overviews(ctx, 0)
 	if err != nil {
 		MapDBError(w, err)
 		return
-	}
-
-	caNames := make(map[int64]string)
-	if cas, err := h.db.ListCAAccounts(ctx); err == nil {
-		for _, ca := range cas {
-			caNames[ca.ID] = ca.Name
-		}
-	}
-
-	dnsNames := make(map[int64]string)
-	if creds, err := h.db.ListDNSCredentials(ctx); err == nil {
-		for _, c := range creds {
-			dnsNames[c.ID] = c.Name
-		}
-	}
-
-	type depStats struct {
-		total   int
-		success int
-		failed  int
-	}
-	depMap := make(map[int64]depStats)
-	if deps, err := h.db.ListAllDeployments(ctx); err == nil {
-		for _, d := range deps {
-			st := depMap[d.CertificateID]
-			st.total++
-			switch d.LastStatus {
-			case model.JobStatusSuccess:
-				st.success++
-			case model.JobStatusFailed:
-				st.failed++
-			}
-			depMap[d.CertificateID] = st
-		}
-	}
-
-	now := time.Now().UTC()
-	out := make([]model.CertificateDTO, 0, len(certs))
-	for i := range certs {
-		st := depMap[certs[i].ID]
-		out = append(out, toCertificateDTO(&certs[i], caNames[certs[i].CAAccountID], dnsNames[certs[i].DNSCredentialID], st.total, st.success, st.failed, now))
 	}
 	OK(w, out)
 }
@@ -142,17 +103,23 @@ func (h *CertHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	renewBefore := 30
-	if req.RenewBeforeDays != nil && *req.RenewBeforeDays > 0 {
-		renewBefore = *req.RenewBeforeDays
+	renewBefore, err := renewalChoice(req.RenewBeforeDays, req.InheritRenew, 0)
+	if err != nil {
+		Fail(w, 400, CodeBadRequest, err.Error(), nil)
+		return
 	}
 	autoRenew := true
 	if req.AutoRenew != nil {
 		autoRenew = *req.AutoRenew
 	}
 
-	sans := normalizeSANs(req.SANs)
-	sansJSON, _ := json.Marshal(sans)
+	names, zone, err := model.ValidateNames(domain, req.SANs, req.ZoneOverride)
+	if err != nil {
+		Fail(w, 400, CodeBadRequest, err.Error(), nil)
+		return
+	}
+	domain = names[0]
+	sansJSON, _ := json.Marshal(names[1:])
 
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -165,7 +132,7 @@ func (h *CertHandler) Create(w http.ResponseWriter, r *http.Request) {
 		SANsJSON:        string(sansJSON),
 		CAAccountID:     caID,
 		DNSCredentialID: req.DNSCredentialID,
-		ZoneOverride:    model.NormalizeDomain(req.ZoneOverride),
+		ZoneOverride:    zone,
 		KeyType:         keyType,
 		RenewBeforeDays: renewBefore,
 		AutoRenew:       autoRenew,
@@ -177,8 +144,6 @@ func (h *CertHandler) Create(w http.ResponseWriter, r *http.Request) {
 		MapDBError(w, err)
 		return
 	}
-	cert.CertDir = h.cfg.CertDir(cert.ID)
-	_ = h.db.UpdateCertificate(ctx, cert)
 
 	h.recordAudit(ctx, "cert.created", model.AuditLevelInfo, cert.ID, cert.Domain, fmt.Sprintf("Created certificate %s", cert.Domain), ClientIPFromContext(ctx))
 
@@ -231,7 +196,11 @@ func (h *CertHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	domainChanged := false
+	original := *cert
+	if req.ConfigVersion != nil && *req.ConfigVersion != original.ConfigVersion {
+		Fail(w, 409, CodeConflict, "证书配置已变更，请刷新后重试", nil)
+		return
+	}
 	if req.Domain != nil {
 		nd := model.NormalizeDomain(*req.Domain)
 		if nd == "" {
@@ -239,7 +208,6 @@ func (h *CertHandler) Update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if nd != cert.Domain {
-			domainChanged = true
 			cert.Domain = nd
 		}
 	}
@@ -288,38 +256,47 @@ func (h *CertHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 		cert.KeyType = kt
 	}
-	if req.RenewBeforeDays != nil {
-		if *req.RenewBeforeDays <= 0 {
-			Fail(w, http.StatusBadRequest, CodeBadRequest, "renew_before_days must be > 0", nil)
-			return
-		}
-		cert.RenewBeforeDays = *req.RenewBeforeDays
+	cert.RenewBeforeDays, err = renewalChoice(req.RenewBeforeDays, req.InheritRenew, cert.RenewBeforeDays)
+	if err != nil {
+		Fail(w, 400, CodeBadRequest, err.Error(), nil)
+		return
 	}
 	if req.AutoRenew != nil {
 		cert.AutoRenew = *req.AutoRenew
 	}
 
-	if domainChanged {
-		cleanupCertDiskDir(h.cfg, cert)
-		cert.Status = model.CertStatusPending
-		cert.IssuerName = ""
-		cert.IssuedSANsJSON = "[]"
-		cert.FingerprintSHA256 = ""
-		cert.NotBefore = nil
-		cert.NotAfter = nil
-		cert.LastIssuedAt = nil
-		cert.LastError = ""
-		cert.RetryCount = 0
-		cert.NextRetryAt = nil
-		cert.LastExpiringNotifiedAt = nil
-		cert.CertDir = h.cfg.CertDir(cert.ID)
+	names, zone, err := model.ValidateNames(cert.Domain, parseStringSlice(cert.SANsJSON), cert.ZoneOverride)
+	if err != nil {
+		Fail(w, 400, CodeBadRequest, err.Error(), nil)
+		return
 	}
-
-	if err := h.db.UpdateCertificate(ctx, cert); err != nil {
+	sans, _ := json.Marshal(names[1:])
+	cert.Domain, cert.ZoneOverride, cert.SANsJSON = names[0], zone, string(sans)
+	domainChanged := cert.Domain != original.Domain
+	critical := domainChanged || cert.SANsJSON != original.SANsJSON || cert.CAAccountID != original.CAAccountID || cert.DNSCredentialID != original.DNSCredentialID || cert.KeyType != original.KeyType || cert.ZoneOverride != original.ZoneOverride
+	if critical {
+		release, err := h.db.Operations.Acquire(ctx, "certificate", id, false)
+		if err != nil {
+			MapDBError(w, err)
+			return
+		}
+		defer release()
+	}
+	if domainChanged {
+		if err := h.db.CheckRecovery(ctx, 0, id); err != nil {
+			MapDBError(w, err)
+			return
+		}
+		h.db.Artifacts.Lock()
+		defer h.db.Artifacts.Unlock()
+	}
+	if err := h.db.UpdateCertificateConfig(ctx, cert, domainChanged); err != nil {
 		MapDBError(w, err)
 		return
 	}
-
+	if domainChanged {
+		cleanupCertDiskDir(h.cfg, cert)
+	}
 	h.recordAudit(ctx, "cert.updated", model.AuditLevelInfo, cert.ID, cert.Domain, fmt.Sprintf("Updated certificate %s", cert.Domain), ClientIPFromContext(ctx))
 
 	dto, err := h.buildCertificateDTO(ctx, cert)
@@ -339,6 +316,18 @@ func (h *CertHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
 		return
 	}
+	release, err := h.db.Operations.Acquire(ctx, "certificate", id, false)
+	if err != nil {
+		MapDBError(w, err)
+		return
+	}
+	defer release()
+	if err := h.db.CheckRecovery(ctx, 0, id); err != nil {
+		MapDBError(w, err)
+		return
+	}
+	h.db.Artifacts.Lock()
+	defer h.db.Artifacts.Unlock()
 	cert, err := h.db.GetCertificate(ctx, id)
 	if err != nil {
 		MapDBError(w, err)
@@ -351,6 +340,20 @@ func (h *CertHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	cleanupCertDiskDir(h.cfg, cert)
 	h.recordAudit(ctx, "cert.deleted", model.AuditLevelInfo, cert.ID, cert.Domain, fmt.Sprintf("Deleted certificate %s", cert.Domain), ClientIPFromContext(ctx))
 	OK(w, map[string]any{"deleted": true})
+}
+
+func (h *CertHandler) RenewalInfo(w http.ResponseWriter, r *http.Request) {
+	id, err := URLParamInt64(r, "id")
+	if err != nil {
+		Fail(w, 400, CodeBadRequest, err.Error(), nil)
+		return
+	}
+	advice, err := h.issuer.RenewalAdvice(r.Context(), id)
+	if err != nil {
+		MapDBError(w, err)
+		return
+	}
+	OK(w, advice)
 }
 
 // Issue handles POST /api/v1/certificates/{id}/issue.
@@ -384,7 +387,7 @@ func (h *CertHandler) ListJobs(w http.ResponseWriter, r *http.Request) {
 		MapDBError(w, err)
 		return
 	}
-	jobs, err := h.db.ListCertJobsByCertificate(ctx, id, 50)
+	jobs, err := h.db.ListCertJobsByCertificate(ctx, id, 50, summaryOptions(r)...)
 	if err != nil {
 		MapDBError(w, err)
 		return
@@ -403,12 +406,33 @@ func (h *CertHandler) GetJob(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
 		return
 	}
-	job, err := h.db.GetCertJob(r.Context(), jobID)
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	if r.URL.Query().Get("download") == "1" {
+		size, err := h.db.CertLogSize(r.Context(), jobID)
+		if err != nil {
+			MapDBError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=job-%d.log", jobID))
+		w.WriteHeader(http.StatusOK)
+		if err := h.db.WriteCertLog(r.Context(), jobID, size, w); err != nil {
+			// Headers are committed. An incomplete transfer must not look like
+			// a successful download or have a JSON error appended to the log.
+			return
+		}
+		return
+	}
+	job, start, err := h.db.CertJobWindow(r.Context(), jobID, offset, r.URL.Query().Get("tail") == "1")
 	if err != nil {
 		MapDBError(w, err)
 		return
 	}
-	OK(w, toCertJobDTO(job))
+	w.Header().Set("X-Log-Offset", strconv.Itoa(start))
+	dto := toCertJobDTO(job)
+	dto.LogOffset = start
+	OK(w, dto)
 }
 
 // GetPEM handles POST /api/v1/certificates/{id}/pem.
@@ -424,31 +448,26 @@ func (h *CertHandler) GetPEM(w http.ResponseWriter, r *http.Request) {
 		_ = BindJSON(r, &req)
 	}
 
+	w.Header().Set("Cache-Control", "no-store, private")
+	h.db.Artifacts.RLock()
 	cert, err := h.db.GetCertificate(ctx, id)
 	if err != nil {
+		h.db.Artifacts.RUnlock()
 		MapDBError(w, err)
 		return
 	}
-
-	dir := resolveCertDir(h.cfg, cert)
-	fullchain, err := os.ReadFile(filepath.Join(dir, "fullchain.pem"))
+	fullchain, privkey, issuerPEM, err := artifacts.Read(artifacts.Dir(h.cfg, cert), cert.FingerprintSHA256)
+	h.db.Artifacts.RUnlock()
 	if err != nil {
-		Fail(w, http.StatusNotFound, CodeNotFound, "Certificate PEM files not found; please issue the certificate first", nil)
+		Fail(w, 404, CodeNotFound, "证书版本不存在或文件校验失败", nil)
 		return
 	}
-	issuerPEM, _ := os.ReadFile(filepath.Join(dir, "issuer.pem"))
-
 	resp := model.CertPEMResponse{
 		FullchainPEM:      string(fullchain),
 		IssuerPEM:         string(issuerPEM),
 		FingerprintSHA256: cert.FingerprintSHA256,
 	}
 	if req.IncludePrivateKey {
-		privkey, err := os.ReadFile(filepath.Join(dir, "privkey.pem"))
-		if err != nil {
-			Fail(w, http.StatusNotFound, CodeNotFound, "Private key PEM file not found", nil)
-			return
-		}
 		resp.PrivkeyPEM = string(privkey)
 		h.recordAudit(ctx, "cert.key_exported", model.AuditLevelWarn, cert.ID, cert.Domain, fmt.Sprintf("Exported private key PEM for %s", cert.Domain), ClientIPFromContext(ctx))
 	}
@@ -464,25 +483,20 @@ func (h *CertHandler) DownloadBundle(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store, private")
+	h.db.Artifacts.RLock()
 	cert, err := h.db.GetCertificate(ctx, id)
 	if err != nil {
+		h.db.Artifacts.RUnlock()
 		MapDBError(w, err)
 		return
 	}
-
-	dir := resolveCertDir(h.cfg, cert)
-	fullchain, err := os.ReadFile(filepath.Join(dir, "fullchain.pem"))
+	fullchain, privkey, issuerPEM, err := artifacts.Read(artifacts.Dir(h.cfg, cert), cert.FingerprintSHA256)
+	h.db.Artifacts.RUnlock()
 	if err != nil {
-		Fail(w, http.StatusNotFound, CodeNotFound, "Certificate bundle not found; please issue the certificate first", nil)
+		Fail(w, 404, CodeNotFound, "证书版本不存在或文件校验失败", nil)
 		return
 	}
-	privkey, err := os.ReadFile(filepath.Join(dir, "privkey.pem"))
-	if err != nil {
-		Fail(w, http.StatusNotFound, CodeNotFound, "Private key not found; please issue the certificate first", nil)
-		return
-	}
-	issuerPEM, _ := os.ReadFile(filepath.Join(dir, "issuer.pem"))
-
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	files := []struct {
@@ -525,26 +539,69 @@ func (h *CertHandler) DownloadBundle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *CertHandler) buildCertificateDTO(ctx context.Context, cert *model.Certificate) (model.CertificateDTO, error) {
-	var caName, dnsName string
-	if ca, err := h.db.GetCAAccount(ctx, cert.CAAccountID); err == nil {
-		caName = ca.Name
+	rows, err := h.overviews(ctx, cert.ID)
+	if err != nil {
+		return model.CertificateDTO{}, err
 	}
-	if dns, err := h.db.GetDNSCredential(ctx, cert.DNSCredentialID); err == nil {
-		dnsName = dns.Name
+	if len(rows) == 0 {
+		return model.CertificateDTO{}, db.ErrNotFound
 	}
-	var total, success, failed int
-	if deps, err := h.db.ListDeploymentsByCertificate(ctx, cert.ID); err == nil {
-		total = len(deps)
-		for _, d := range deps {
-			switch d.LastStatus {
-			case model.JobStatusSuccess:
-				success++
-			case model.JobStatusFailed:
-				failed++
-			}
+	return rows[0], nil
+}
+
+func renewalChoice(days *int, inherit *bool, old int) (int, error) {
+	if inherit != nil && *inherit {
+		if days != nil {
+			return 0, errors.New("继承全局时请勿同时填写自定义天数")
 		}
+		return 0, nil
 	}
-	return toCertificateDTO(cert, caName, dnsName, total, success, failed, time.Now().UTC()), nil
+	if days == nil {
+		if inherit != nil && old == 0 {
+			return 0, errors.New("请设置自定义提前天数")
+		}
+		return old, nil
+	}
+	if *days < 1 || *days > 365 {
+		return 0, errors.New("续期提前天数应为 1 至 365 的整数")
+	}
+	return *days, nil
+}
+
+func (h *CertHandler) overviews(ctx context.Context, id int64) ([]model.CertificateDTO, error) {
+	rows, err := h.db.CertificateOverviews(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	settings, err := h.db.GetSettingsDTO(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	loc := h.cfg.Location()
+	next := acme.NextInspectTime(now, settings.InspectTime, loc)
+	out := make([]model.CertificateDTO, 0, len(rows))
+	for _, v := range rows {
+		c := v.Cert
+		dto := toCertificateDTO(c, v.CA, v.DNS, v.Total, v.Verified, v.Failed, now)
+		dto.DeploymentStale = v.Stale
+		dto.ConfigVersion = c.ConfigVersion
+		dto.NeedsReview = c.NeedsReview
+		dto.CertDir = artifacts.Dir(h.cfg, c)
+		dto.InheritRenew = c.RenewBeforeDays <= 0
+		if dto.InheritRenew {
+			dto.RenewBeforeDays = settings.RenewBeforeDays
+		}
+		if c.NotAfter != nil {
+			at := c.NotAfter.Add(-time.Duration(dto.RenewBeforeDays) * 24 * time.Hour)
+			dto.RenewAt = &at
+		}
+		dto.NextInspection = &next
+		dto.ExpectedOrderAt = acme.EstimateOrderAt(c, next, dto.RenewAt, settings.InspectTime, loc)
+		dto.DueNext = acme.RenewalDue(c, settings.RenewBeforeDays, next) && (c.NextRetryAt == nil || !c.NextRetryAt.After(next))
+		out = append(out, dto)
+	}
+	return out, nil
 }
 
 func (h *CertHandler) recordAudit(ctx context.Context, evtType, level string, certID int64, domain, msg, actorIP string) {
@@ -643,16 +700,14 @@ func parseStringSlice(raw string) []string {
 	return out
 }
 
-func resolveCertDir(cfg *config.Config, cert *model.Certificate) string {
-	if cert != nil && strings.TrimSpace(cert.CertDir) != "" {
-		return cert.CertDir
-	}
-	if cfg != nil && cert != nil {
-		return cfg.CertDir(cert.ID)
-	}
-	return ""
-}
-
 func cleanupCertDiskDir(cfg *config.Config, cert *model.Certificate) {
 	acme.CleanupCertDir(cfg, cert)
+}
+
+func summaryOptions(r *http.Request) []int64 {
+	if r.URL.Query().Get("summary") != "1" {
+		return nil
+	}
+	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+	return []int64{max(0, before)}
 }

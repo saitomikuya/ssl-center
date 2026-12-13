@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"ssl-center/internal/crypto"
 
 	_ "modernc.org/sqlite"
 )
@@ -18,7 +21,11 @@ import (
 //go:embed migrations/001_init.sql
 var initSQL string
 
-const ExpectedTableCount = 12
+//go:embed migrations/002_reliability.sql
+var reliabilitySQL string
+
+const ExpectedTableCount = 13
+const SchemaVersion = 2
 
 var (
 	ErrNotFound           = errors.New("record not found")
@@ -31,13 +38,20 @@ var (
 // DB wraps the SQLite connection pool and protects atomic database swaps
 // during backup restoration.
 type DB struct {
-	mu   sync.RWMutex
-	sql  *sql.DB
-	path string
+	blocked atomic.Bool
+	// Operations serializes only conflicting resources. Artifacts protects the
+	// short DB/file generation switch, not network I/O or archive compression.
+	Operations Operations
+	Artifacts  sync.RWMutex
+	Traffic    sync.RWMutex
+	cipher     *crypto.Cipher
+	mu         sync.RWMutex
+	sql        *sql.DB
+	path       string
 }
 
 // Open opens or creates the SQLite database at path, enforces WAL/FK/busy_timeout
-// pragmas, applies embedded migrations, and verifies the 12-table schema.
+// pragmas, applies embedded migrations, and verifies the versioned schema.
 func Open(path string) (*DB, error) {
 	if path == "" {
 		return nil, errors.New("database path must not be empty")
@@ -99,21 +113,24 @@ func runMigrations(sqlDB *sql.DB) error {
 	if err := sqlDB.QueryRow("PRAGMA user_version;").Scan(&userVersion); err != nil {
 		return fmt.Errorf("read user_version: %w", err)
 	}
-	if userVersion < 1 {
+	if userVersion > SchemaVersion {
+		return fmt.Errorf("database version %d is newer than supported version %d", userVersion, SchemaVersion)
+	}
+	migrations := []string{initSQL, reliabilitySQL}
+	for v := userVersion; v < len(migrations); v++ {
 		tx, err := sqlDB.Begin()
 		if err != nil {
-			return fmt.Errorf("begin migration tx: %w", err)
+			return err
 		}
-		if _, err := tx.Exec(initSQL); err != nil {
+		if _, err = tx.Exec(migrations[v]); err == nil {
+			_, err = tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", v+1))
+		}
+		if err != nil {
 			_ = tx.Rollback()
-			return fmt.Errorf("execute 001_init.sql: %w", err)
+			return fmt.Errorf("migration %d: %w", v+1, err)
 		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration tx: %w", err)
-		}
-
-		if _, err := sqlDB.Exec("PRAGMA user_version = 1;"); err != nil {
-			return fmt.Errorf("set user_version: %w", err)
+		if err = tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %d: %w", v+1, err)
 		}
 	}
 

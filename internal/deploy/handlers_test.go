@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -211,7 +212,7 @@ func TestHostAndDeployHandlers_CRUDPushAndSecurity(t *testing.T) {
 	var createdDep model.DeploymentDTO
 	b, _ = json.Marshal(env.Data)
 	_ = json.Unmarshal(b, &createdDep)
-	if createdDep.FullchainPath != filepath.Join(remoteCertDir, "example.com", "fullchain.pem") {
+	if createdDep.FullchainPath != filepath.Join(remoteCertDir, fmt.Sprintf("example.com-%d", createdDep.CertificateID), "fullchain.pem") {
 		t.Fatalf("derived fullchain_path = %q", createdDep.FullchainPath)
 	}
 	if !strings.Contains(createdDep.ReloadCommand, "--force") || !strings.Contains(createdDep.ReloadCommand, "caddy-edge") {

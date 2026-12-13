@@ -215,12 +215,19 @@ func (h *HostHandler) UpdateHost(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
 		return
 	}
+	release, err := h.db.Operations.Acquire(r.Context(), "host", id, false)
+	if err != nil {
+		MapDBError(w, err)
+		return
+	}
+	defer release()
 	existing, err := h.db.GetHost(r.Context(), id)
 	if err != nil {
 		MapDBError(w, err)
 		return
 	}
 
+	original := *existing
 	var req model.UpdateHostRequest
 	if err := BindJSON(r, &req); err != nil {
 		Fail(w, http.StatusBadRequest, CodeBadRequest, "Invalid JSON request body", nil)
@@ -346,6 +353,15 @@ func (h *HostHandler) UpdateHost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if original.Host != existing.Host || original.Port != existing.Port || original.Username != existing.Username ||
+		original.CaddyHostCaddyfile != existing.CaddyHostCaddyfile || original.CaddyContainer != existing.CaddyContainer ||
+		original.CaddyContainerCaddyfile != existing.CaddyContainerCaddyfile || original.CaddyEnabled != existing.CaddyEnabled ||
+		original.CaddyHostCertDir != existing.CaddyHostCertDir || original.CaddyContainerCertDir != existing.CaddyContainerCertDir {
+		if err := h.db.CheckRecovery(r.Context(), id, 0); err != nil {
+			MapDBError(w, err)
+			return
+		}
+	}
 	if err := h.db.UpdateHost(r.Context(), existing); err != nil {
 		MapDBError(w, err)
 		return
@@ -373,6 +389,12 @@ func (h *HostHandler) DeleteHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	release, err := h.db.Operations.Acquire(r.Context(), "host", id, false)
+	if err != nil {
+		MapDBError(w, err)
+		return
+	}
+	defer release()
 	existing, err := h.db.GetHost(r.Context(), id)
 	if err != nil {
 		MapDBError(w, err)
@@ -618,28 +640,15 @@ func (h *HostHandler) ListHostDeployments(w http.ResponseWriter, r *http.Request
 		Fail(w, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
 		return
 	}
-	host, err := h.db.GetHost(r.Context(), id)
+	_, err = h.db.GetHost(r.Context(), id)
 	if err != nil {
 		MapDBError(w, err)
 		return
 	}
-	deps, err := h.db.ListDeploymentsByHost(r.Context(), id)
+	out, err := deploymentList(r, h.db, 0, id)
 	if err != nil {
 		MapDBError(w, err)
 		return
-	}
-
-	certDomains := make(map[int64]string)
-	out := make([]model.DeploymentDTO, 0, len(deps))
-	for i := range deps {
-		dom, ok := certDomains[deps[i].CertificateID]
-		if !ok {
-			if cert, cErr := h.db.GetCertificate(r.Context(), deps[i].CertificateID); cErr == nil {
-				dom = cert.Domain
-			}
-			certDomains[deps[i].CertificateID] = dom
-		}
-		out = append(out, deploymentToDTO(&deps[i], dom, host))
 	}
 	OK(w, out)
 }

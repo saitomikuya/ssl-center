@@ -64,21 +64,31 @@ export interface DiffLine {
 export function computeLineDiff(oldText: string, newText: string): DiffLine[] {
   const a = oldText.replace(/\r\n/g, '\n').split('\n')
   const b = newText.replace(/\r\n/g, '\n').split('\n')
+  return diffRange(a, b)
+}
+
+function diffRange(a: string[], b: string[]): DiffLine[] {
   const m = a.length
   const n = b.length
-
-  // Guard for very large files: fallback to simple line-by-line prefix/suffix if m*n > 250000
-  if (m * n > 250000) {
+  let start = 0
+  let end = 0
+  while (start < Math.min(m, n) && a[start] === b[start]) start++
+  while (end < Math.min(m, n) - start && a[m-end-1] === b[n-end-1]) end++
+  if (start + end) {
     const out: DiffLine[] = []
-    const maxLen = Math.max(m, n)
-    for (let i = 0; i < maxLen; i++) {
-      if (i < m && i < n && a[i] === b[i]) {
-        out.push({ type: 'same', oldLine: i + 1, newLine: i + 1, text: a[i] })
-      } else {
-        if (i < m) out.push({ type: 'del', oldLine: i + 1, text: a[i] })
-        if (i < n) out.push({ type: 'add', newLine: i + 1, text: b[i] })
-      }
+    for (let i = 0; i < start; i++) out.push({ type: 'same', text: a[i], oldLine: i+1, newLine: i+1 })
+    for (const row of diffRange(a.slice(start, m-end), b.slice(start, n-end))) {
+      if (row.oldLine) row.oldLine += start
+      if (row.newLine) row.newLine += start
+      out.push(row)
     }
+    for (let i = 0; i < end; i++) out.push({ type: 'same', text: a[m-end+i], oldLine: m-end+i+1, newLine: n-end+i+1 })
+    return out
+  }
+  if (!m || !n || m*n > 250000) {
+    const out: DiffLine[] = []
+    a.forEach((text, i) => out.push({ type: 'del', oldLine: i+1, text }))
+    b.forEach((text, i) => out.push({ type: 'add', newLine: i+1, text }))
     return out
   }
 
@@ -132,5 +142,5 @@ export function certSubdirName(domain: string, certId: number): string {
     d = d.slice(2)
   }
   const sanitized = d.replace(/[^a-zA-Z0-9._-]/g, '').replace(/^[._-]+|[._-]+$/g, '')
-  return sanitized || `cert_${certId}`
+  return sanitized ? `${sanitized.slice(0, 210)}-${certId}` : `cert_${certId}`
 }

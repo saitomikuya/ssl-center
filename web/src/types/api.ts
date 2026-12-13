@@ -82,6 +82,7 @@ export interface ChecklistItem {
 }
 
 export interface DashboardResponse {
+  attention: Attention
   cert_stats: CertHealthStats
   host_stats: HostOverviewStats
   deployment_stats: DeploymentOverviewStats
@@ -209,6 +210,13 @@ export type KeyType = 'EC256' | 'EC384' | 'RSA2048'
 export type CertStatus = 'pending' | 'issuing' | 'valid' | 'expiring' | 'expired' | 'error'
 
 export interface CertificateDTO {
+  inherit_renew: boolean
+  config_version: number
+  needs_review: boolean
+  renew_at?: string
+  expected_order_at?: string
+  next_inspection?: string
+  due_next: boolean
   id: number
   name: string
   domain: string
@@ -233,6 +241,7 @@ export interface CertificateDTO {
   retry_count: number
   next_retry_at?: string | null
   cert_dir: string
+  deployment_stale: number
   deployment_total: number
   deployment_success: number
   deployment_failed: number
@@ -241,6 +250,7 @@ export interface CertificateDTO {
 }
 
 export interface CreateCertRequest {
+  inherit_renew?: boolean
   name: string
   domain: string
   sans: string[]
@@ -253,6 +263,8 @@ export interface CreateCertRequest {
 }
 
 export interface UpdateCertRequest {
+  inherit_renew?: boolean
+  config_version?: number
   name?: string
   domain?: string
   sans?: string[]
@@ -285,6 +297,7 @@ export interface CertJobStage {
 }
 
 export interface CertJobDTO {
+  log_offset: number
   id: number
   certificate_id: number
   trigger_type: string
@@ -302,6 +315,7 @@ export interface IssueCertResponse {
 }
 
 export interface CertJobSSEEvent {
+  offset?: number
   type: 'stage' | 'log' | 'done' | string
   job_id: number
   status: string
@@ -451,6 +465,9 @@ export type DeployTemplate = 'caddy_docker' | 'local_dir' | 'custom_ssh'
 export type ReloadMode = 'docker_exec' | 'caddy_admin_api' | 'webhook' | 'custom_cmd' | 'none'
 
 export interface DeploymentDTO {
+  sync_state: string
+  recovery_pending: boolean
+  path_conflict: boolean
   id: number
   certificate_id: number
   cert_domain?: string
@@ -550,6 +567,7 @@ export interface CaddyfileResponse {
 }
 
 export interface SaveCaddyfileRequest {
+  expected_path?: string
   content: string
   expected_sha256: string
   force: boolean
@@ -576,6 +594,7 @@ export interface CaddyValidateResponse {
 }
 
 export interface CaddySnapshotDTO {
+  publish_state: string
   id: number
   host_id: number
   version: number
@@ -589,6 +608,9 @@ export interface CaddySnapshotDTO {
 }
 
 export interface CaddySaveResponse {
+  write_ok: boolean
+  restore_ok: boolean
+  rollback_reload_ok: boolean
   sha256: string
   reload_ok: boolean
   output: string
@@ -597,6 +619,7 @@ export interface CaddySaveResponse {
 }
 
 export interface CaddyDiffResponse {
+  host_path: string
   snapshot_id: number
   version: number
   snapshot_sha256: string
@@ -670,6 +693,7 @@ export interface WebhookTestResponse {
 }
 
 export interface SettingsDTO {
+  snapshot_keep?: number
   inspect_time: string
   renew_before_days: number
   expiring_warn_days: number
@@ -679,6 +703,7 @@ export interface SettingsDTO {
 }
 
 export interface UpdateSettingsRequest {
+  snapshot_keep?: number
   inspect_time?: string
   renew_before_days?: number
   expiring_warn_days?: number
@@ -687,6 +712,8 @@ export interface UpdateSettingsRequest {
 }
 
 export interface PruneResult {
+  deliveries_deleted: number
+  snapshots_deleted: number
   cert_jobs_deleted: number
   deploy_logs_deleted: number
   audit_events_deleted: number
@@ -699,4 +726,48 @@ export interface RestoreResult {
   pre_restore_dir: string
   relogin_required: boolean
   message: string
+}
+
+export interface Attention {
+  has_ca: boolean
+  has_dns: boolean
+  has_alerts: boolean
+  delivery_failures: number
+  retries: number
+  review: number
+  due: number
+  stale: number
+  last_inspection: string
+  next_inspection: string
+  timezone: string
+  as_of: string
+}
+export interface ExternalPath {
+  id: number
+  host_id: number
+  host: string
+  certificate_id: number
+  domain: string
+  chain: string
+  key: string
+  issuer: string
+  enabled: boolean
+}
+export interface StorageUsage {
+  database_bytes: number
+  certificate_bytes: number
+  snapshot_bytes: number
+  restore_point_bytes: number
+  free_bytes: number
+}
+export interface Delivery {
+  id: number
+  event_id: string
+  webhook_id: number
+  event: string
+  status: string
+  attempts: number
+  next_attempt: string
+  last_error: string
+  created_at: string
 }

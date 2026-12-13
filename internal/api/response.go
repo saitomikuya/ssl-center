@@ -108,6 +108,12 @@ func URLParamInt64(r *http.Request, key string) (int64, error) {
 // MapDBError translates sentinel repository errors into standard HTTP responses.
 func MapDBError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, db.ErrPathConflict), errors.Is(err, db.ErrPendingRecovery):
+		Fail(w, 409, CodeConflict, err.Error(), nil)
+	case errors.Is(err, db.ErrPathInvalid):
+		Fail(w, 400, CodeBadRequest, err.Error(), nil)
+	case errors.Is(err, db.ErrBusy):
+		Fail(w, http.StatusConflict, CodeConflict, "对象正在执行任务，请稍后重试", nil)
 	case errors.Is(err, db.ErrNotFound):
 		Fail(w, http.StatusNotFound, CodeNotFound, "Resource not found", nil)
 	case errors.Is(err, db.ErrInvalidReference):

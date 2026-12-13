@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import {
   AlertTriangle,
@@ -42,7 +42,7 @@ import {
 } from '@/api/caddy'
 import { listCertificates } from '@/api/certificates'
 import { ApiError } from '@/api/client'
-import { createCertificateDeployment, listDeploymentLogs, pushDeployment } from '@/api/deployments'
+import { createCertificateDeployment, pushDeployment } from '@/api/deployments'
 import {
   createHost,
   deleteHost,
@@ -58,8 +58,13 @@ import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import LineDiffViewer from '@/components/ui/LineDiffViewer.vue'
 import ModalDialog from '@/components/ui/ModalDialog.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
+import DeploymentLogs from '@/components/DeploymentLogs.vue'
+import DeploymentState from '@/components/DeploymentState.vue'
+import { useCaddyDraft, workspaceKey, publicationFailure } from '@/composables/useCaddyDraft'
+import { caddyDrafts } from '@/stores/drafts'
+import { deploymentDefaults, tlsSnippet } from '@/utils/deployment'
 import { showToast } from '@/stores/toast'
-import { certSubdirName, copyToClipboard, formatDateTime, truncateFingerprint } from '@/utils/format'
+import { copyToClipboard, formatDateTime, truncateFingerprint } from '@/utils/format'
 import type {
   CaddyConflictDetails,
   CaddyContainerInfo,
@@ -67,7 +72,6 @@ import type {
   CaddySnapshotDTO,
   CaddyValidateErrorDetails,
   CertificateDTO,
-  DeployLog,
   DeploymentDTO,
   DeployTemplate,
   DetectedCaddyConfig,
@@ -89,6 +93,9 @@ const saveShortcutLabel = isMac ? '⌘S' : 'Ctrl+S'
 // Hosts List & Selection
 // ============================================================================
 const hosts = ref<HostDTO[]>([])
+function recentCheck(h: HostDTO) {
+  return !!h.last_check_at && Date.now() - Date.parse(h.last_check_at) <= 86400000
+}
 const hostsLoading = ref(false)
 const selectedHostId = ref<number | null>(null)
 const initialTab = route.query.tab === 'deployments' || route.query.tab === 'caddy' ? route.query.tab : 'info'
@@ -98,12 +105,36 @@ const selectedHost = computed(
   () => hosts.value.find((h) => h.id === selectedHostId.value) || null,
 )
 
+const mobileDetail = ref(!!route.query.hostId)
+let listScroll = 0
+let hostEpoch = 0
+let listRequest = 0
+let initialSelection = true
+let depRequest: AbortController | undefined
+let caddyRequest: AbortController | undefined
+let diffRequest: AbortController | undefined
+let snapshotRequest: AbortController | undefined
+
+function showDetail() {
+  if (window.matchMedia('(max-width: 1023px)').matches) {
+    if (!mobileDetail.value) listScroll = window.scrollY
+    void nextTick(() => window.scrollTo(0,0))
+  }
+  mobileDetail.value = true
+}
+function backToList() {
+  mobileDetail.value = false
+  void nextTick(() => window.scrollTo(0, listScroll))
+}
 async function loadHosts(preserveSelection = true) {
+  const request = ++listRequest
   hostsLoading.value = true
   try {
     const list = await listHosts()
+    if (request !== listRequest) return
     hosts.value = list
-    const queryHostId = Number(route.query.hostId)
+    const queryHostId = initialSelection ? Number(route.query.hostId) : 0
+    initialSelection = false
     if (queryHostId && list.some((h) => h.id === queryHostId)) {
       selectedHostId.value = queryHostId
     } else if (preserveSelection && selectedHostId.value && list.some((h) => h.id === selectedHostId.value)) {
@@ -116,7 +147,7 @@ async function loadHosts(preserveSelection = true) {
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '加载主机列表失败')
   } finally {
-    hostsLoading.value = false
+    if (request === listRequest) hostsLoading.value = false
   }
 }
 
@@ -124,20 +155,22 @@ const pendingSwitchHost = ref<HostDTO | null>(null)
 const dirtySwitchConfirmOpen = ref(false)
 
 function selectHost(host: HostDTO) {
-  if (host.id === selectedHostId.value) return
+  if (host.id === selectedHostId.value) return showDetail()
+  if (publishing.value || rollingBack.value) return showToast('warning', '正在提交配置，请等待任务完成')
   if (isCaddyDirty.value) {
     pendingSwitchHost.value = host
     dirtySwitchConfirmOpen.value = true
     return
   }
   selectedHostId.value = host.id
+  showDetail()
 }
 
 function confirmSwitchHost() {
   dirtySwitchConfirmOpen.value = false
   if (pendingSwitchHost.value) {
-    caddySavedContent.value = caddyContent.value
     selectedHostId.value = pendingSwitchHost.value.id
+    showDetail()
     pendingSwitchHost.value = null
   }
 }
@@ -356,6 +389,7 @@ async function submitHost() {
         caddy_container_cert_dir: hostForm.caddy_container_cert_dir.trim(),
       })
       selectedHostId.value = created.id
+      showDetail()
       showToast('success', 'SSH 主机已添加')
     }
     hostModalOpen.value = false
@@ -380,11 +414,13 @@ const disablingCaddy = ref(false)
 
 async function handleTestConnection() {
   if (!selectedHost.value) return
+  const epoch = hostEpoch
   testingConn.value = true
   testResult.value = null
   discoverResult.value = null
   try {
     const res = await testHostConnection(selectedHost.value.id)
+    if (epoch !== hostEpoch) return
     testResult.value = res
     const caddyRequired = selectedHost.value.caddy_enabled
     if (res.ssh_ok && (!caddyRequired || (res.docker_ok && res.caddy_running))) {
@@ -394,6 +430,7 @@ async function handleTestConnection() {
     }
     await loadHosts()
   } catch (err) {
+    if (epoch !== hostEpoch) return
     showToast('error', err instanceof Error ? err.message : '连接测试失败')
   } finally {
     testingConn.value = false
@@ -402,9 +439,11 @@ async function handleTestConnection() {
 
 async function handleDiscoverCaddy(containerName?: string) {
   if (!selectedHost.value) return
+  const epoch = hostEpoch
   discovering.value = true
   try {
     const res = await discoverHostCaddy(selectedHost.value.id, containerName)
+    if (epoch !== hostEpoch) return
     discoverResult.value = res
     if (res.detected_caddy_config) {
       showToast('success', `已探测到容器「${res.detected_caddy_config.container_name}」的挂载路径`)
@@ -414,6 +453,7 @@ async function handleDiscoverCaddy(containerName?: string) {
       showToast('warning', res.message || '未检测到运行中的 Caddy 容器')
     }
   } catch (err) {
+    if (epoch !== hostEpoch) return
     showToast('error', err instanceof Error ? err.message : '自动探测失败')
   } finally {
     discovering.value = false
@@ -422,6 +462,8 @@ async function handleDiscoverCaddy(containerName?: string) {
 
 async function applyDiscoveredConfig(cfg: DetectedCaddyConfig) {
   if (!selectedHost.value) return
+  const epoch = hostEpoch
+  const id = selectedHost.value.id
   applyingConfig.value = true
   try {
     await updateHost(selectedHost.value.id, {
@@ -432,10 +474,12 @@ async function applyDiscoveredConfig(cfg: DetectedCaddyConfig) {
       caddy_host_cert_dir: cfg.host_cert_dir || selectedHost.value.caddy_host_cert_dir,
       caddy_container_cert_dir: cfg.container_cert_dir || selectedHost.value.caddy_container_cert_dir,
     })
+    if (epoch !== hostEpoch) return
     showToast('success', `已自动保存「${cfg.container_name}」路径配置`)
     await loadHosts()
-    await handleTestConnection()
+    if (selectedHostId.value === id) await handleTestConnection()
   } catch (err) {
+    if (epoch !== hostEpoch) return
     showToast('error', err instanceof Error ? err.message : '应用探测配置失败')
   } finally {
     applyingConfig.value = false
@@ -444,15 +488,18 @@ async function applyDiscoveredConfig(cfg: DetectedCaddyConfig) {
 
 async function handleDisableCaddyForHost() {
   if (!selectedHost.value) return
+  const epoch = hostEpoch
   disablingCaddy.value = true
   try {
     await updateHost(selectedHost.value.id, { caddy_enabled: false })
+    if (epoch !== hostEpoch) return
     testResult.value = null
     discoverResult.value = null
     caddyLoadError.value = ''
     showToast('success', '已关闭该主机的 Caddy 管理工作台，可继续仅推送证书文件')
     await loadHosts()
   } catch (err) {
+    if (epoch !== hostEpoch) return
     showToast('error', err instanceof Error ? err.message : '操作失败')
   } finally {
     disablingCaddy.value = false
@@ -659,7 +706,11 @@ async function confirmDeleteHost() {
   if (!selectedHost.value) return
   deleteLoading.value = true
   try {
+    const key = workspaceKey(selectedHost.value)
+    if (caddyDrafts.has(key) && !confirm('删除主机会清除该主机未发布的草稿，确认继续吗？')) return
     await deleteHost(selectedHost.value.id)
+    caddyDrafts.delete(key)
+    mobileDetail.value = false
     showToast('success', '主机已删除')
     deleteConfirmOpen.value = false
     selectedHostId.value = null
@@ -684,11 +735,7 @@ const hostDeployments = ref<DeploymentDTO[]>([])
 const loadedDeploymentsHostId = ref<number | null>(null)
 const deploymentsLoading = ref(false)
 const pushingId = ref<number | null>(null)
-const logsModalOpen = ref(false)
-const logsTargetName = ref('')
-const logsTargetTlsEnabled = ref(true)
-const deployLogs = ref<DeployLog[]>([])
-const deployLogsLoading = ref(false)
+const logTarget = ref<DeploymentDTO | null>(null)
 
 const bindCertModalOpen = ref(false)
 const allCerts = ref<CertificateDTO[]>([])
@@ -701,26 +748,34 @@ const bindForm = reactive({
 })
 
 async function loadHostDeployments(hostId: number, force = false) {
-  if (!force && loadedDeploymentsHostId.value === hostId) return
+  if (selectedHostId.value !== hostId || (!force && (loadedDeploymentsHostId.value === hostId || deploymentsLoading.value))) return
+  depRequest?.abort()
+  depRequest = new AbortController()
+  const { signal } = depRequest
   deploymentsLoading.value = true
   try {
-    hostDeployments.value = await listHostDeployments(hostId)
+    const list = await listHostDeployments(hostId, signal)
+    if (signal.aborted || selectedHostId.value !== hostId) return
+    hostDeployments.value = list
     loadedDeploymentsHostId.value = hostId
   } catch (err) {
-    showToast('error', err instanceof Error ? err.message : '加载已部署证书失败')
+    if (!signal.aborted) showToast('error', err instanceof Error ? err.message : '加载已部署证书失败')
   } finally {
-    deploymentsLoading.value = false
+    if (!signal.aborted) deploymentsLoading.value = false
   }
 }
 
 async function openBindCertModal() {
   if (!selectedHost.value) return
+  const epoch = hostEpoch
   bindForm.template = selectedHost.value.is_local && !selectedHost.value.caddy_enabled ? 'local_dir' : 'caddy_docker'
   bindForm.name = ''
   bindCertModalOpen.value = true
   allCertsLoading.value = true
   try {
-    allCerts.value = await listCertificates()
+    const certs = await listCertificates()
+    if (epoch !== hostEpoch || !bindCertModalOpen.value) return
+    allCerts.value = certs
     if (allCerts.value.length > 0) {
       bindForm.certificate_id = allCerts.value[0].id
       bindForm.name = `${selectedHost.value.name} Caddy`
@@ -743,11 +798,6 @@ async function submitBindCert() {
   if (!cert) return
 
   const h = selectedHost.value
-  const baseCertDir = (h.caddy_host_cert_dir || '/opt/caddy/certs').replace(/\/+$/, '')
-  const subDir = `${baseCertDir}/${certSubdirName(cert.domain, cert.id)}`
-  const container = h.caddy_container || 'caddy'
-  const caddyfile = h.caddy_container_caddyfile || '/etc/caddy/Caddyfile'
-
   bindSaving.value = true
   try {
     await createCertificateDeployment(cert.id, {
@@ -755,18 +805,12 @@ async function submitBindCert() {
       name: bindForm.name.trim() || `${h.name} Caddy`,
       template: bindForm.template,
       enabled: true,
-      fullchain_path: `${subDir}/fullchain.pem`,
-      privkey_path: `${subDir}/privkey.pem`,
-      issuer_path: `${subDir}/issuer.pem`,
+      ...deploymentDefaults(h, cert, bindForm.template),
       cert_file_mode: '0644',
       key_file_mode: '0600',
-      reload_mode: bindForm.template === 'caddy_docker' ? 'docker_exec' : 'none',
-      reload_command: bindForm.template === 'caddy_docker' ? `docker exec '${container}' caddy reload --config '${caddyfile}' --force` : '',
       reload_webhook_url: '',
       tls_verify_enabled: true,
-      tls_verify_host: !h.is_local ? h.host : '',
       tls_verify_port: 443,
-      tls_verify_sni: cert.domain.startsWith('*.') ? cert.domain.slice(2) : cert.domain,
     })
     bindCertModalOpen.value = false
     showToast('success', `已将证书「${cert.domain}」绑定到当前主机`)
@@ -783,7 +827,9 @@ async function handleQuickPush(d: DeploymentDTO) {
   try {
     const log = await pushDeployment(d.id)
     if (log.status === 'success') {
-      if (d.tls_verify_enabled && !log.tls_verified && log.error_message) {
+      if (!d.tls_verify_enabled) {
+        showToast('info', `「${d.name}」已写入，未启用 TLS 校验`)
+      } else if (!log.tls_verified) {
         showToast('warning', `「${d.name}」证书已写入，首次 TLS 指纹尚未生效；请更新 Caddyfile 后再次推送验证`)
       } else {
         showToast('success', `「${d.name}」推送成功`)
@@ -791,27 +837,11 @@ async function handleQuickPush(d: DeploymentDTO) {
     } else {
       showToast('error', `「${d.name}」推送失败: ${log.error_message || '请查看日志'}`)
     }
-    if (selectedHost.value) {
-      await loadHostDeployments(selectedHost.value.id, true)
-    }
+    await loadHostDeployments(d.host_id, true)
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '推送失败')
   } finally {
     pushingId.value = null
-  }
-}
-
-async function openDeployLogs(d: DeploymentDTO) {
-  logsTargetName.value = d.name
-  logsTargetTlsEnabled.value = d.tls_verify_enabled
-  logsModalOpen.value = true
-  deployLogsLoading.value = true
-  try {
-    deployLogs.value = await listDeploymentLogs(d.id)
-  } catch (err) {
-    showToast('error', err instanceof Error ? err.message : '加载日志失败')
-  } finally {
-    deployLogsLoading.value = false
   }
 }
 
@@ -820,19 +850,18 @@ async function openDeployLogs(d: DeploymentDTO) {
 // ============================================================================
 const caddyEditorRef = ref<InstanceType<typeof CaddyEditor> | null>(null)
 const caddyLoading = ref(false)
-const caddyLoadedOnce = ref(false)
-const caddyContent = ref('')
-const caddySavedContent = ref('')
-const expectedSHA256 = ref('')
+const { caddyLoadedOnce, caddyContent, expectedSHA256, caddyHostPath, workspace, draft, isCaddyDirty,
+  resetWorking, setBaseline, discardDraft, restoreDraft } = useCaddyDraft(selectedHost)
 const caddyMountType = ref('')
-const caddyHostPath = ref('')
 const caddySummary = ref('')
 const caddyLineWrap = ref(false)
 const caddyErrorLine = ref<number | null>(null)
 const caddyFeedback = ref<{ ok: boolean; title: string; output: string } | null>(null)
 const caddyLoadError = ref('')
 
-const isCaddyDirty = computed(() => caddyLoadedOnce.value && caddyContent.value !== caddySavedContent.value)
+const draftPrompt = ref(false)
+const needsRefresh = ref(false)
+const moreSnapshots = ref(false)
 
 const siteGenForm = reactive({
   deploymentId: 0,
@@ -845,6 +874,7 @@ const formatting = ref(false)
 const validating = ref(false)
 const publishing = ref(false)
 const reloading = ref(false)
+const editorBusy = computed(() => publishing.value || rollingBack.value || reloading.value || caddyLoading.value || validating.value || formatting.value)
 
 // 409 Conflict Diff Modal
 const conflictModalOpen = ref(false)
@@ -854,6 +884,10 @@ const conflictDetails = ref<CaddyConflictDetails | null>(null)
 const snapshotsModalOpen = ref(false)
 const snapshotsLoading = ref(false)
 const snapshots = ref<CaddySnapshotDTO[]>([])
+const snapshotLabels: Record<string, string> = {
+  baseline: '原文件', active: '重载成功', publishing: '发布中', conflict: '版本冲突',
+  rolled_back: '已回退', interrupted: '中断待核对', unknown: '状态待核对', failed: '重载失败',
+}
 const diffModalOpen = ref(false)
 const snapshotDiff = ref<CaddyDiffResponse | null>(null)
 const diffLoading = ref(false)
@@ -892,35 +926,67 @@ const filteredContainerLogs = computed(() => {
 })
 
 async function loadCaddyfile() {
-  if (!selectedHost.value || !selectedHost.value.caddy_enabled) return
+  const host = selectedHost.value
+  if (!host?.caddy_enabled || editorBusy.value) return
+  caddyRequest?.abort()
+  caddyRequest = new AbortController()
+  const { signal } = caddyRequest
   caddyLoading.value = true
   caddyLoadError.value = ''
   caddyErrorLine.value = null
   caddyFeedback.value = null
+  const before = caddyContent.value
   try {
-    const res = await getCaddyfile(selectedHost.value.id)
-    caddyContent.value = res.content
-    caddySavedContent.value = res.content
-    caddyLoadedOnce.value = true
-    expectedSHA256.value = res.sha256
+    const res = await getCaddyfile(host.id, signal)
+    if (signal.aborted) return
+    if (isCaddyDirty.value || caddyContent.value !== before) {
+      if (res.host_caddyfile_path !== caddyHostPath.value) {
+        needsRefresh.value = true
+        return showToast('warning', '配置路径已变更，请刷新主机列表，原路径草稿已保留')
+      }
+      conflictDetails.value = { expected_sha256: expectedSHA256.value, remote_sha256: res.sha256, remote_content: res.content }
+      conflictModalOpen.value = true
+      return
+    }
     caddyMountType.value = res.mount_type
-    caddyHostPath.value = res.host_caddyfile_path
+    setBaseline(res.content, res.sha256, res.host_caddyfile_path)
+    needsRefresh.value = false
+    draftPrompt.value = !!draft.value && draft.value.content !== res.content
   } catch (err) {
-    caddyLoadError.value = err instanceof Error ? err.message : '拉取远程 Caddyfile 失败'
+    if (signal.aborted) return
+    const message = err instanceof Error ? err.message : '拉取远程 Caddyfile 失败'
+    if (caddyLoadedOnce.value) showToast('error', message)
+    else caddyLoadError.value = message
   } finally {
-    caddyLoading.value = false
+    if (!signal.aborted) caddyLoading.value = false
   }
 }
 
+function recoverDraft() {
+  if (draft.value?.path !== caddyHostPath.value || !caddyLoadedOnce.value) return
+  const remote = { remote_content: caddyContent.value, remote_sha256: expectedSHA256.value, expected_sha256: draft.value.hash }
+  restoreDraft()
+  draftPrompt.value = false
+  if (remote.remote_sha256 !== expectedSHA256.value) {
+    conflictDetails.value = remote
+    conflictModalOpen.value = true
+  }
+}
+
+function forgetDraft() {
+  if (!confirm('确认丢弃本标签页中这份未发布的草稿吗？')) return
+  discardDraft()
+  draftPrompt.value = false
+}
+
 function initStarterCaddyfile() {
+  if (editorBusy.value || (draft.value && !confirm('使用模板会替换未发布草稿，确定继续吗？'))) return
   const firstDep = hostDeployments.value[0]
   const sampleDomain = firstDep?.cert_domain ? (firstDep.cert_domain.startsWith('*.') ? firstDep.cert_domain.slice(2) : firstDep.cert_domain) : 'example.com'
   const tlsLine = firstDep ? `\t${buildTlsSnippet(firstDep)}\n` : ''
   caddyContent.value = `# SSL Center 初始化模板\n${sampleDomain} {\n${tlsLine}\treverse_proxy 127.0.0.1:8080\n}\n`
-  caddySavedContent.value = ''
-  caddyLoadedOnce.value = true
+  setBaseline('', '', selectedHost.value?.caddy_host_caddyfile || '/opt/caddy/Caddyfile', true)
   caddyLoadError.value = ''
-  expectedSHA256.value = ''
   showToast('info', '已填入最小 Caddyfile 模板，修改后点击「保存并重载」即可创建线上配置')
 }
 
@@ -950,43 +1016,8 @@ const localCaddyMountSnippet = computed(() => {
   return lines.join('\n')
 })
 
-function mapHostCertPathToContainer(
-  hostPath: string,
-  hostRoot: string,
-  containerRoot: string,
-): string {
-  const trimmed = hostPath.trim()
-  if (!trimmed) return ''
-  if (hostRoot === '/') {
-    if (trimmed.startsWith('/')) {
-      return containerRoot === '/' ? trimmed : `${containerRoot}${trimmed}`
-    }
-    return trimmed
-  }
-  if (trimmed === hostRoot) {
-    return containerRoot
-  }
-  if (trimmed.startsWith(`${hostRoot}/`)) {
-    const rel = trimmed.slice(hostRoot.length)
-    return containerRoot === '/' ? rel : `${containerRoot}${rel}`
-  }
-  return trimmed
-}
-
-function buildTlsSnippet(d: DeploymentDTO): string {
-  const hostRoot = (selectedHost.value?.caddy_host_cert_dir || '/opt/caddy/certs').trim().replace(/\/+$/, '') || '/'
-  const certRoot = (selectedHost.value?.caddy_container_cert_dir || '/certs').trim().replace(/\/+$/, '') || '/'
-  const fallbackSubdir = certSubdirName(d.cert_domain || '', d.certificate_id)
-  const fallbackPrefix = certRoot === '/' ? `/${fallbackSubdir}` : `${certRoot}/${fallbackSubdir}`
-
-  const fullchain = d.fullchain_path?.trim()
-    ? mapHostCertPathToContainer(d.fullchain_path, hostRoot, certRoot)
-    : `${fallbackPrefix}/fullchain.pem`
-  const privkey = d.privkey_path?.trim()
-    ? mapHostCertPathToContainer(d.privkey_path, hostRoot, certRoot)
-    : `${fallbackPrefix}/privkey.pem`
-
-  return `tls ${fullchain} ${privkey}`
+function buildTlsSnippet(d: DeploymentDTO) {
+  return tlsSnippet(selectedHost.value, d)
 }
 
 function insertTlsSnippet(d: DeploymentDTO) {
@@ -1011,28 +1042,39 @@ function insertReverseProxyBlock() {
 }
 
 async function handleFormat() {
-  if (!selectedHost.value) return
+  if (!selectedHost.value || editorBusy.value) return
+  if (!caddyLoadedOnce.value || draftPrompt.value) return
+  const epoch = hostEpoch
+  const text = caddyContent.value
   formatting.value = true
   caddyFeedback.value = null
   try {
-    const res = await formatCaddyfile(selectedHost.value.id, caddyContent.value)
+    const res = await formatCaddyfile(selectedHost.value.id, text)
+    if (epoch !== hostEpoch) return
+    if (caddyContent.value !== text) return showToast('info', '内容已变化，请重新操作')
     caddyContent.value = res.content
     caddyErrorLine.value = null
     showToast('success', '已完成 Caddyfile 格式化')
   } catch (err) {
+    if (epoch !== hostEpoch) return
     showToast('error', err instanceof Error ? err.message : '格式化失败')
   } finally {
-    formatting.value = false
+    if (epoch === hostEpoch) formatting.value = false
   }
 }
 
 async function handleValidate() {
-  if (!selectedHost.value) return
+  if (!selectedHost.value || editorBusy.value) return
+  if (!caddyLoadedOnce.value || draftPrompt.value) return
+  const epoch = hostEpoch
+  const text = caddyContent.value
   validating.value = true
   caddyErrorLine.value = null
   caddyFeedback.value = null
   try {
-    const res = await validateCaddyfile(selectedHost.value.id, caddyContent.value)
+    const res = await validateCaddyfile(selectedHost.value.id, text)
+    if (epoch !== hostEpoch) return
+    if (caddyContent.value !== text) return showToast('info', '内容已变化，请重新操作')
     if (res.valid) {
       caddyFeedback.value = {
         ok: true,
@@ -1050,46 +1092,50 @@ async function handleValidate() {
       showToast('error', '预校验未通过，请根据报错行修正配置')
     }
   } catch (err) {
+    if (epoch !== hostEpoch) return
     showToast('error', err instanceof Error ? err.message : '预校验请求失败')
   } finally {
-    validating.value = false
+    if (epoch === hostEpoch) validating.value = false
   }
 }
 
-async function handlePublish(force = false) {
-  if (!selectedHost.value) return
+async function handlePublish(reviewed = false) {
+  const host = selectedHost.value
+  if (!host || !caddyLoadedOnce.value || !caddyHostPath.value || editorBusy.value || draftPrompt.value) return
+  if (reviewed && !conflictDetails.value) return
+  if (!reviewed && (needsRefresh.value || conflictModalOpen.value)) return showToast('warning', '请先拉取并核对线上配置')
+  const epoch = hostEpoch
+  const content = caddyContent.value
+  const path = caddyHostPath.value
+  const hash = reviewed ? conflictDetails.value!.remote_sha256 : expectedSHA256.value
+  const summary = caddySummary.value
   publishing.value = true
   caddyErrorLine.value = null
   caddyFeedback.value = null
   try {
-    const res = await saveCaddyfile(selectedHost.value.id, {
-      content: caddyContent.value,
-      expected_sha256: expectedSHA256.value,
-      force,
-      summary: caddySummary.value.trim() || (force ? '强制覆盖发布' : '在线编辑发布'),
+    const res = await saveCaddyfile(host.id, {
+      content, expected_path: path, expected_sha256: hash, force: false,
+      summary: summary.trim() || (reviewed ? '对比后发布' : '在线编辑发布'),
     })
-    expectedSHA256.value = res.sha256
-    caddySavedContent.value = caddyContent.value
-    caddyLoadedOnce.value = true
+    if (epoch !== hostEpoch) return
     conflictModalOpen.value = false
-    caddySummary.value = ''
-    if (res.reload_ok) {
-      caddyFeedback.value = {
-        ok: true,
-        title: '保存并热重载成功',
-        output: res.output || 'Caddy reloaded successfully',
-      }
-      showToast('success', 'Caddyfile 已保存并热重载生效')
+    if (res.reload_ok && res.write_ok) {
+      discardDraft()
+      setBaseline(content, res.sha256, path, true)
+      if (caddySummary.value === summary) caddySummary.value = ''
+      needsRefresh.value = false
+      const title = caddyContent.value === content ? '保存并热重载成功' : '已提交版本重载成功，后续改动仍为草稿'
+      caddyFeedback.value = { ok: true, title, output: res.output }
+      showToast('success', title)
     } else {
-      caddyFeedback.value = {
-        ok: false,
-        title: res.rolled_back ? '重载失败，已自动回滚至上一版本' : '保存成功但重载失败',
-        output: res.output,
-      }
-      showToast('error', res.rolled_back ? 'Caddy 重载失败，已自动回滚保护线上服务' : '重载失败')
+      needsRefresh.value = !res.rolled_back || res.sha256 !== expectedSHA256.value
+      const title = publicationFailure(res)
+      caddyFeedback.value = { ok: false, title, output: res.output }
+      showToast('error', title)
     }
   } catch (err) {
-    if (err instanceof ApiError && err.code === 'CADDYFILE_CONFLICT') {
+    if (epoch !== hostEpoch) return
+    if (err instanceof ApiError && err.code === 'CADDYFILE_CONFLICT' && err.details) {
       conflictDetails.value = err.details as CaddyConflictDetails
       conflictModalOpen.value = true
     } else if (err instanceof ApiError && err.code === 'CADDY_VALIDATE_FAILED') {
@@ -1102,28 +1148,30 @@ async function handlePublish(force = false) {
       }
       showToast('error', '校验未通过，已阻断写入线上文件')
     } else {
+      if (!(err instanceof ApiError) || err.status === 0 || err.status >= 500) needsRefresh.value = true
       showToast('error', err instanceof Error ? err.message : '发布失败')
     }
   } finally {
-    publishing.value = false
+    if (epoch === hostEpoch) publishing.value = false
   }
 }
 
 function applyRemoteVersionFromConflict() {
-  if (!conflictDetails.value) return
-  caddyContent.value = conflictDetails.value.remote_content
-  caddySavedContent.value = conflictDetails.value.remote_content
-  caddyLoadedOnce.value = true
-  expectedSHA256.value = conflictDetails.value.remote_sha256
+  if (!conflictDetails.value || publishing.value || !confirm('确认丢弃当前草稿，加载刚才对比的线上版本吗？')) return
+  discardDraft()
+  setBaseline(conflictDetails.value.remote_content, conflictDetails.value.remote_sha256, caddyHostPath.value)
+  needsRefresh.value = false
   conflictModalOpen.value = false
   showToast('info', '已刷新加载线上最新版本')
 }
 
 async function handleReloadOnly() {
-  if (!selectedHost.value) return
+  if (!selectedHost.value || editorBusy.value) return
+  const epoch = hostEpoch
   reloading.value = true
   try {
     const res = await reloadCaddy(selectedHost.value.id)
+    if (epoch !== hostEpoch) return
     caddyFeedback.value = {
       ok: res.reload_ok,
       title: res.reload_ok ? '仅重载 Caddy 成功' : '重载失败',
@@ -1131,82 +1179,97 @@ async function handleReloadOnly() {
     }
     showToast(res.reload_ok ? 'success' : 'error', res.reload_ok ? 'Caddy 已热重载' : '重载失败')
   } catch (err) {
+    if (epoch !== hostEpoch) return
     showToast('error', err instanceof Error ? err.message : '重载请求失败')
   } finally {
-    reloading.value = false
+    if (epoch === hostEpoch) reloading.value = false
   }
 }
 
 async function openSnapshotsModal() {
-  if (!selectedHost.value) return
   snapshotsModalOpen.value = true
+  snapshots.value = []
+  moreSnapshots.value = false
+  await fetchSnapshots()
+}
+async function fetchSnapshots() {
+  if (!selectedHost.value) return
+  snapshotRequest?.abort()
+  snapshotRequest = new AbortController()
+  const { signal } = snapshotRequest
   snapshotsLoading.value = true
   try {
-    snapshots.value = await listCaddySnapshots(selectedHost.value.id)
+    const list = await listCaddySnapshots(selectedHost.value.id, snapshots.value.at(-1)?.id, signal)
+    if (signal.aborted) return
+    snapshots.value.push(...list)
+    moreSnapshots.value = list.length === 50
   } catch (err) {
-    showToast('error', err instanceof Error ? err.message : '加载历史快照失败')
+    if (!signal.aborted) showToast('error', err instanceof Error ? err.message : '加载历史快照失败')
   } finally {
-    snapshotsLoading.value = false
+    if (!signal.aborted) snapshotsLoading.value = false
   }
 }
 
 async function openSnapshotDiff(snap: CaddySnapshotDTO) {
-  if (!selectedHost.value) return
+  if (!selectedHost.value || selectedHost.value.id !== snap.host_id) return
+  diffRequest?.abort()
+  diffRequest = new AbortController()
+  const { signal } = diffRequest
   diffModalOpen.value = true
   diffLoading.value = true
+  rollbackTarget.value = snap
   snapshotDiff.value = null
   try {
-    snapshotDiff.value = await getCaddySnapshotDiff(selectedHost.value.id, snap.id)
+    const data = await getCaddySnapshotDiff(snap.host_id, snap.id, signal)
+    if (!signal.aborted && data.snapshot_id === snap.id) snapshotDiff.value = data
   } catch (err) {
+    if (signal.aborted) return
     diffModalOpen.value = false
-    showToast('error', err instanceof Error ? err.message : '获取快照 Diff 失败')
+    showToast('error', err instanceof Error ? err.message : '获取快照差异失败')
   } finally {
-    diffLoading.value = false
+    if (!signal.aborted) diffLoading.value = false
   }
 }
 
-function requestRollback(snap: CaddySnapshotDTO) {
-  rollbackTarget.value = snap
-  rollbackConfirmOpen.value = true
-}
-
 async function confirmRollback() {
-  if (!selectedHost.value || !rollbackTarget.value) return
+  const snap = rollbackTarget.value
+  const comparison = snapshotDiff.value
+  if (!snap || !comparison || !comparison.host_path || !selectedHost.value || selectedHost.value.id !== snap.host_id ||
+      comparison.snapshot_id !== snap.id || editorBusy.value) return
+  const epoch = hostEpoch
+  const keep = isCaddyDirty.value
+  const previous = caddyContent.value
   rollingBack.value = true
   try {
-    const version = rollbackTarget.value.version
-    const res = await rollbackCaddySnapshot(selectedHost.value.id, rollbackTarget.value.id)
-    rollbackConfirmOpen.value = false
-    snapshotsModalOpen.value = false
-    expectedSHA256.value = res.sha256
-    await loadCaddyfile()
-    const reloadOutput = res.snapshot?.reload_output || res.output
-    if (res.reload_ok) {
-      caddyFeedback.value = {
-        ok: true,
-        title: `已回滚至快照 v${version} 并重载成功`,
-        output: reloadOutput || 'Caddy reloaded successfully',
-      }
-      showToast('success', `已回滚至快照 v${version} 并重载`)
+    const res = await rollbackCaddySnapshot(snap.host_id, snap.id, comparison)
+    if (epoch !== hostEpoch) return
+    rollbackConfirmOpen.value = diffModalOpen.value = snapshotsModalOpen.value = false
+    if (res.reload_ok && res.write_ok) {
+      const keepText = keep || caddyContent.value !== previous
+      setBaseline(comparison.snapshot_content, res.sha256, comparison.host_path, keepText)
+      needsRefresh.value = false
+      caddyLoadError.value = ''
+      const title = `已回滚至快照 v${snap.version} 并重载${keepText ? '，未发布草稿已保留' : ''}`
+      caddyFeedback.value = { ok: true, title, output: res.output }
+      showToast('success', title)
     } else {
-      caddyFeedback.value = {
-        ok: false,
-        title: res.rolled_back
-          ? `回滚至快照 v${version} 后重载失败，已自动恢复原配置`
-          : `已回滚至快照 v${version}，但 Caddy 重载失败`,
-        output: reloadOutput || 'Reload failed',
-      }
-      showToast(
-        'warning',
-        reloadOutput
-          ? `已回滚至快照 v${version}，但 Caddy 重载失败: ${reloadOutput}`
-          : `已回滚至快照 v${version}，但 Caddy 重载失败`,
-      )
+      needsRefresh.value = !res.rolled_back || res.sha256 !== expectedSHA256.value
+      const title = publicationFailure(res)
+      caddyFeedback.value = { ok: false, title, output: res.output }
+      showToast('warning', title)
     }
   } catch (err) {
-    showToast('error', err instanceof Error ? err.message : '回滚失败')
+    if (epoch !== hostEpoch) return
+    rollbackConfirmOpen.value = false
+    if (err instanceof ApiError && err.status === 409) {
+      diffModalOpen.value = false
+      showToast('warning', '线上内容或路径已变化，请重新对比')
+    } else {
+      needsRefresh.value = true
+      showToast('error', err instanceof Error ? err.message : '回滚失败，请核实线上状态')
+    }
   } finally {
-    rollingBack.value = false
+    if (epoch === hostEpoch) rollingBack.value = false
   }
 }
 
@@ -1218,36 +1281,52 @@ async function openContainerModal() {
 
 async function refreshContainerInfo() {
   if (!selectedHost.value) return
+  const epoch = hostEpoch
   containerLoading.value = true
   try {
-    containerInfo.value = await getCaddyContainerInfo(selectedHost.value.id)
+    const info = await getCaddyContainerInfo(selectedHost.value.id)
+    if (epoch === hostEpoch) containerInfo.value = info
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '查询容器状态失败')
   } finally {
-    containerLoading.value = false
+    if (epoch === hostEpoch) containerLoading.value = false
   }
 }
 
 // ============================================================================
 // Reactive Sync on Host or Tab Change + Dirty Draft Guard
 // ============================================================================
-watch(selectedHostId, (id) => {
-  testResult.value = null
-  discoverResult.value = null
-  caddyContent.value = ''
-  caddySavedContent.value = ''
-  caddyLoadedOnce.value = false
-  expectedSHA256.value = ''
-  caddyFeedback.value = null
-  caddyLoadError.value = ''
-  caddyErrorLine.value = null
+function cancelReads() {
+  ++hostEpoch
+  depRequest?.abort()
+  caddyRequest?.abort()
+  snapshotRequest?.abort()
+  diffRequest?.abort()
+}
+watch([workspace, () => selectedHost.value?.caddy_enabled], () => {
+  cancelReads()
+  resetWorking()
+  siteGenForm.domain = ''
+  siteGenForm.deploymentId = 0
+  testResult.value = discoverResult.value = null
+  hostDeployments.value = []
+  containerInfo.value = logTarget.value = null
+  snapshots.value = []
+  snapshotDiff.value = conflictDetails.value = rollbackTarget.value = null
+  snapshotsModalOpen.value = containerModalOpen.value = diffModalOpen.value = false
+  rollbackConfirmOpen.value = conflictModalOpen.value = bindCertModalOpen.value = false
   loadedDeploymentsHostId.value = null
+  publishing.value = validating.value = formatting.value = false
+  rollingBack.value = reloading.value = containerLoading.value = false
+  caddyLoading.value = deploymentsLoading.value = snapshotsLoading.value = diffLoading.value = false
+  draftPrompt.value = needsRefresh.value = false
+  caddyMountType.value = caddySummary.value = caddyLoadError.value = containerLogSearch.value = ''
+  caddyFeedback.value = caddyErrorLine.value = null
+  const id = selectedHost.value?.id
   if (!id) return
-  void loadHostDeployments(id, true)
-  if (activeTab.value === 'caddy') {
-    void loadCaddyfile()
-  }
-})
+  if (activeTab.value !== 'info') void loadHostDeployments(id)
+  if (activeTab.value === 'caddy') void loadCaddyfile()
+}, { flush: 'sync' })
 
 watch(hostDeployments, (deps) => {
   if (deps.length > 0) {
@@ -1277,28 +1356,19 @@ watch(activeTab, (tab) => {
   }
 })
 
-function handleBeforeUnload(e: BeforeUnloadEvent) {
-  if (isCaddyDirty.value) {
-    e.preventDefault()
-    e.returnValue = ''
+onBeforeRouteLeave((to) => {
+  if (to.path === '/login' || to.path === '/connection') return true
+  if (publishing.value || rollingBack.value) {
+    showToast('warning', '正在提交配置，请等待任务完成')
+    return false
   }
-}
-
-onBeforeRouteLeave((_to, _from, next) => {
-  if (isCaddyDirty.value && !window.confirm('Caddyfile 编辑器存在未保存的改动，确定离开吗？')) {
-    next(false)
-    return
-  }
-  next()
+  return !isCaddyDirty.value || window.confirm('尚有未发布的配置，离开后只在本标签页内保留草稿，确定离开吗？')
 })
 
-onMounted(() => {
-  window.addEventListener('beforeunload', handleBeforeUnload)
-  void loadHosts()
-})
-
+onMounted(() => { void loadHosts() })
 onUnmounted(() => {
-  window.removeEventListener('beforeunload', handleBeforeUnload)
+  ++listRequest
+  cancelReads()
 })
 </script>
 
@@ -1309,7 +1379,7 @@ onUnmounted(() => {
       <div>
         <h1 class="text-2xl font-bold tracking-tight text-slate-900">主机与 Caddy</h1>
         <p class="mt-1 text-sm text-slate-500">
-          管理 SSH 远程主机、内置 Local 本机、证书部署目标及 Caddyfile 在线安全编排
+          管理受控主机、证书部署与 Caddy 配置
         </p>
       </div>
       <div class="flex items-center gap-2.5">
@@ -1335,7 +1405,7 @@ onUnmounted(() => {
     <!-- Layout: Host Cards Selector + 3-Tab Workbench -->
     <div class="grid gap-6 lg:grid-cols-12">
       <!-- Left Column: Host List Cards -->
-      <div class="min-w-0 space-y-3 lg:col-span-4 xl:col-span-3">
+      <div class="min-w-0 space-y-3 lg:col-span-4 xl:col-span-3" :class="{ 'hidden lg:block': mobileDetail && selectedHost }">
         <div
           v-if="hostsLoading && hosts.length === 0"
           class="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500"
@@ -1361,6 +1431,7 @@ onUnmounted(() => {
                 :class="selectedHostId === h.id ? 'text-indigo-600' : 'text-slate-400'"
               />
               <span class="truncate text-sm font-semibold text-slate-900">{{ h.name }}</span>
+              <span v-if="caddyDrafts.has(workspaceKey(h))" class="shrink-0 rounded bg-amber-100 px-1 text-xs text-amber-900">草稿</span>
             </div>
             <span
               v-if="h.is_local"
@@ -1379,7 +1450,7 @@ onUnmounted(() => {
               <span
                 class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ring-1 ring-inset"
                 :class="
-                  h.last_check_ok === true
+                  h.last_check_ok === true && recentCheck(h)
                     ? 'bg-emerald-50 text-emerald-700 ring-emerald-600/20'
                     : h.last_check_ok === false
                       ? 'bg-rose-50 text-rose-700 ring-rose-600/20'
@@ -1389,16 +1460,16 @@ onUnmounted(() => {
                 <span
                   class="h-1.5 w-1.5 rounded-full"
                   :class="
-                    h.last_check_ok === true
+                    h.last_check_ok === true && recentCheck(h)
                       ? 'bg-emerald-500'
                       : h.last_check_ok === false
                         ? 'bg-rose-500'
                         : 'bg-slate-400'
                   "
                 />
-                {{ h.last_check_ok === true ? '在线' : h.last_check_ok === false ? '离线' : '未检测' }}
+                {{ h.last_check_ok === true && recentCheck(h) ? '在线' : h.last_check_ok === false ? '检测失败' : h.last_check_at ? '待复检' : '未检测' }}
               </span>
-              <StatusBadge v-if="h.caddy_enabled" :status="h.caddy_status || 'unknown'" />
+              <StatusBadge v-if="h.caddy_enabled && recentCheck(h)" :status="h.caddy_status || 'unknown'" />
               <span v-else class="rounded bg-slate-100 px-2 py-0.5 text-slate-500">未启用 Caddy</span>
             </div>
             <span class="text-slate-500 tabular-nums">{{ h.deployment_count }} 个部署</span>
@@ -1407,7 +1478,8 @@ onUnmounted(() => {
       </div>
 
       <!-- Right Column: 3-Tab Host & Caddy Workbench -->
-      <div class="min-w-0 lg:col-span-8 xl:col-span-9">
+      <div class="min-w-0 lg:col-span-8 xl:col-span-9" :class="{ 'hidden lg:block': !mobileDetail || !selectedHost }">
+        <button type="button" class="mb-3 rounded-lg border bg-white px-3 py-2 text-sm text-indigo-700 lg:hidden" @click="backToList">← 返回主机列表</button>
         <div
           v-if="!selectedHost"
           class="rounded-xl border border-dashed border-slate-300 bg-white p-12 text-center text-sm text-slate-500"
@@ -1451,7 +1523,7 @@ onUnmounted(() => {
                   </button>
                   <button
                     type="button"
-                    :disabled="reloading || selectedHost.caddy_status !== 'running'"
+                    :disabled="editorBusy || selectedHost.caddy_status !== 'running'"
                     :title="selectedHost.caddy_status !== 'running' ? 'Caddy 容器未运行，无法重载' : '不修改 Caddyfile，直接执行容器热重载'"
                     class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
                     @click="handleReloadOnly"
@@ -1472,7 +1544,7 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div class="mt-4 flex gap-4 overflow-x-auto sm:gap-6">
+            <div class="mt-4 flex flex-wrap gap-3 sm:gap-6">
               <button
                 type="button"
                 class="shrink-0 border-b-2 pb-3 text-xs font-semibold transition"
@@ -1483,7 +1555,7 @@ onUnmounted(() => {
                 "
                 @click="activeTab = 'info'"
               >
-                ① 主机信息与检测
+                主机检测
               </button>
               <button
                 type="button"
@@ -1495,7 +1567,7 @@ onUnmounted(() => {
                 "
                 @click="activeTab = 'deployments'"
               >
-                ② 已部署证书 ({{ hostDeployments.length }})
+                部署 ({{ loadedDeploymentsHostId === selectedHost.id ? hostDeployments.length : selectedHost.deployment_count }})
               </button>
               <button
                 type="button"
@@ -1507,7 +1579,7 @@ onUnmounted(() => {
                 "
                 @click="activeTab = 'caddy'"
               >
-                <span>③ Caddyfile 编辑器</span>
+                <span>Caddyfile</span>
                 <span v-if="isCaddyDirty" class="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
                   未保存
                 </span>
@@ -1807,13 +1879,7 @@ onUnmounted(() => {
                     <div class="flex flex-wrap items-center gap-2">
                       <span class="text-sm font-semibold text-slate-900">{{ d.cert_domain || `Cert #${d.certificate_id}` }}</span>
                       <span class="text-xs text-slate-500">({{ d.name }})</span>
-                      <StatusBadge :status="d.last_status || 'pending'" />
-                      <span
-                        v-if="d.tls_verify_enabled && d.last_status === 'success' && !d.last_cert_fingerprint"
-                        class="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 ring-1 ring-amber-200"
-                      >
-                        待 TLS 生效
-                      </span>
+                      <DeploymentState :target="d" @recovered="loadHostDeployments(d.host_id, true)" />
                     </div>
                     <div class="mt-1 break-all font-mono text-[11px] text-slate-500">
                       {{ d.fullchain_path }}
@@ -1832,7 +1898,7 @@ onUnmounted(() => {
                   </div>
                   <div class="flex flex-wrap items-center gap-2">
                     <button
-                      v-if="d.tls_verify_enabled && d.last_status === 'success' && !d.last_cert_fingerprint && selectedHost.caddy_enabled"
+                      v-if="d.sync_state === 'awaiting_verification' && selectedHost.caddy_enabled"
                       type="button"
                       class="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100"
                       @click="activeTab = 'caddy'"
@@ -1842,7 +1908,7 @@ onUnmounted(() => {
                     </button>
                     <button
                       type="button"
-                      :disabled="pushingId === d.id"
+                      :disabled="!!pushingId || d.recovery_pending || d.path_conflict || d.sync_state === 'running'"
                       class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
                       @click="handleQuickPush(d)"
                     >
@@ -1852,7 +1918,7 @@ onUnmounted(() => {
                     <button
                       type="button"
                       class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                      @click="openDeployLogs(d)"
+                      @click="logTarget = d"
                     >
                       <FileText class="h-3 w-3" />
                       日志
@@ -1881,12 +1947,21 @@ onUnmounted(() => {
             </div>
 
             <div v-else class="space-y-4">
+              <div v-if="draftPrompt && draft" role="status" class="space-y-2 rounded-xl bg-amber-50 p-3 text-sm text-amber-900">
+                <p>此主机和路径有一份未发布的草稿。核对差异后再继续编辑。</p>
+                <LineDiffViewer :old-text="caddyContent" :new-text="draft.content" old-label="线上" new-label="标签页草稿" />
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" class="rounded border border-amber-600 px-3 py-2" @click="recoverDraft">恢复草稿</button>
+                  <button type="button" class="rounded px-3 py-2" @click="forgetDraft">丢弃草稿</button>
+                </div>
+              </div>
+              <p v-if="needsRefresh" role="alert" class="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">上次提交的运行结果或版本有待核实。请拉取线上配置进行对比，再决定是否重新发布。</p>
               <!-- Toolbar (Caddyfile actions) -->
               <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5">
                 <div class="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    :disabled="caddyLoading"
+                    :disabled="editorBusy || draftPrompt"
                     class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                     @click="loadCaddyfile"
                   >
@@ -1895,7 +1970,7 @@ onUnmounted(() => {
                   </button>
                   <button
                     type="button"
-                    :disabled="formatting || caddyLoading || !!caddyLoadError"
+                    :disabled="editorBusy || !caddyLoadedOnce || draftPrompt"
                     :title="caddyLoadError ? '请先解决 Caddyfile 加载错误后再格式化' : '使用 caddy fmt 格式化'"
                     class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
                     @click="handleFormat"
@@ -1905,7 +1980,7 @@ onUnmounted(() => {
                   </button>
                   <button
                     type="button"
-                    :disabled="validating || caddyLoading || !!caddyLoadError"
+                    :disabled="editorBusy || !caddyLoadedOnce || draftPrompt"
                     :title="caddyLoadError ? '请先解决 Caddyfile 加载错误后再预校验' : '使用 caddy validate 校验语法'"
                     class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
                     @click="handleValidate"
@@ -1934,7 +2009,7 @@ onUnmounted(() => {
 
                 <button
                   type="button"
-                  :disabled="publishing || caddyLoading || !!caddyLoadError"
+                  :disabled="editorBusy || !caddyLoadedOnce || draftPrompt || needsRefresh"
                   title="写入宿主机 Caddyfile 并热重载 Caddy 容器"
                   class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
                   @click="handlePublish(false)"
@@ -2039,7 +2114,7 @@ onUnmounted(() => {
               </div>
 
               <!-- Editor + Deployed Certs TLS Snippet Picker & Site Block Generator -->
-              <div class="grid gap-4 xl:grid-cols-12">
+              <div class="grid gap-4 xl:grid-cols-12" :inert="draftPrompt || !caddyLoadedOnce || caddyLoading">
                 <div class="relative h-[480px] min-w-0 xl:col-span-8">
                   <div
                     v-if="caddyLoading"
@@ -2050,6 +2125,7 @@ onUnmounted(() => {
                   </div>
                   <Suspense>
                     <CaddyEditor
+                      :key="workspace"
                       ref="caddyEditorRef"
                       v-model="caddyContent"
                       :error-line="caddyErrorLine"
@@ -2086,6 +2162,7 @@ onUnmounted(() => {
                       />
                       <select
                         v-if="hostDeployments.length > 0"
+                        aria-label="选择插入配置的证书"
                         v-model.number="siteGenForm.deploymentId"
                         class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
                       >
@@ -2412,15 +2489,15 @@ onUnmounted(() => {
     <!-- 409 Conflict Diff Modal -->
     <ModalDialog
       :open="conflictModalOpen"
-      title="检测到 Caddyfile 外部变更冲突 (409 Conflict)"
-      subtitle="线上文件在您加载后已被外部修改，请对比差异后选择处理方式"
+      title="对比线上配置与草稿"
+      subtitle="请先核对差异。发布时将再次校验刚刚读取的路径和版本。"
       max-width="5xl"
       @close="conflictModalOpen = false"
     >
       <div v-if="conflictDetails" class="space-y-4">
         <div class="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-800">
           <ShieldAlert class="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
-          <div class="space-y-1 font-mono">
+          <div class="min-w-0 space-y-1 break-all font-mono">
             <div>加载时 SHA-256: {{ conflictDetails.expected_sha256 }}</div>
             <div>线上最新 SHA-256: {{ conflictDetails.remote_sha256 }}</div>
           </div>
@@ -2447,7 +2524,7 @@ onUnmounted(() => {
           class="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
           @click="applyRemoteVersionFromConflict"
         >
-          刷新加载线上版本
+          丢弃草稿并加载线上
         </button>
         <button
           type="button"
@@ -2455,7 +2532,7 @@ onUnmounted(() => {
           class="rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
           @click="handlePublish(true)"
         >
-          {{ publishing ? '覆盖中...' : '强制覆盖发布' }}
+          {{ publishing ? '发布中...' : '按对比结果发布' }}
         </button>
       </template>
     </ModalDialog>
@@ -2467,7 +2544,7 @@ onUnmounted(() => {
       max-width="4xl"
       @close="snapshotsModalOpen = false"
     >
-      <div v-if="snapshotsLoading" class="py-10 text-center text-sm text-slate-500">
+      <div v-if="snapshotsLoading && !snapshots.length" class="py-10 text-center text-sm text-slate-500">
         正在加载历史快照...
       </div>
       <div v-else-if="snapshots.length === 0" class="py-10 text-center text-sm text-slate-500">
@@ -2492,7 +2569,7 @@ onUnmounted(() => {
                   v-if="expectedSHA256 && s.sha256 === expectedSHA256"
                   class="ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-emerald-700"
                 >
-                  当前线上
+                  与编辑基线一致
                 </span>
               </td>
               <td class="px-3 py-3">
@@ -2500,7 +2577,7 @@ onUnmounted(() => {
                 <div class="font-mono text-[11px] text-slate-400">{{ s.action }} · {{ s.sha256.slice(0, 10) }}</div>
               </td>
               <td class="px-3 py-3">
-                <StatusBadge :status="s.reload_ok ? 'success' : 'failed'" :label="s.reload_ok ? '重载成功' : '重载失败'" />
+                <StatusBadge :status="s.reload_ok ? 'success' : 'failed'" :label="snapshotLabels[s.publish_state] || (s.reload_ok ? '重载成功' : '重载失败')" />
               </td>
               <td class="px-3 py-3 font-mono text-slate-500 tabular-nums">{{ formatDateTime(s.created_at) }}</td>
               <td class="px-3 py-3 text-right">
@@ -2510,15 +2587,7 @@ onUnmounted(() => {
                     class="rounded border border-slate-200 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100"
                     @click="openSnapshotDiff(s)"
                   >
-                    查看 Diff
-                  </button>
-                  <button
-                    type="button"
-                    :disabled="Boolean(expectedSHA256 && s.sha256 === expectedSHA256)"
-                    class="rounded border border-indigo-200 bg-indigo-50 px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-40"
-                    @click="requestRollback(s)"
-                  >
-                    一键回滚
+                    对比与回滚
                   </button>
                 </div>
               </td>
@@ -2527,6 +2596,7 @@ onUnmounted(() => {
         </table>
       </div>
       <template #footer>
+        <button v-if="moreSnapshots" type="button" class="px-3 py-2 text-sm text-indigo-700" :disabled="snapshotsLoading" @click="fetchSnapshots">加载更早快照</button>
         <button
           type="button"
           class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
@@ -2549,13 +2619,17 @@ onUnmounted(() => {
       </div>
       <div v-else-if="snapshotDiff" class="space-y-4">
         <LineDiffViewer
-          :old-text="snapshotDiff.snapshot_content"
-          :new-text="snapshotDiff.current_content"
-          :old-label="`历史快照 v${snapshotDiff.version}`"
-          new-label="当前线上版本"
+          :new-text="snapshotDiff.snapshot_content"
+          :old-text="snapshotDiff.current_content"
+          :new-label="`历史快照 v${snapshotDiff.version}`"
+          old-label="当前线上版本"
         />
       </div>
       <template #footer>
+        <button v-if="snapshotDiff" type="button" class="rounded-lg bg-indigo-600 px-3 py-2 text-sm text-white disabled:opacity-50"
+          :disabled="editorBusy || draftPrompt || snapshotDiff.snapshot_sha256 === snapshotDiff.current_sha256 ||
+            snapshotDiff.host_path !== (caddyHostPath || selectedHost?.caddy_host_caddyfile || '/opt/caddy/Caddyfile')"
+          @click="rollbackConfirmOpen = true">回滚到此版本</button>
         <button
           type="button"
           class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
@@ -2641,67 +2715,7 @@ onUnmounted(() => {
       </template>
     </ModalDialog>
 
-    <!-- Deploy Logs Modal -->
-    <ModalDialog
-      :open="logsModalOpen"
-      :title="`部署推送日志 — ${logsTargetName}`"
-      max-width="4xl"
-      @close="logsModalOpen = false"
-    >
-      <div v-if="deployLogsLoading" class="py-10 text-center text-sm text-slate-500">
-        加载历史日志...
-      </div>
-      <div v-else-if="deployLogs.length === 0" class="py-10 text-center text-sm text-slate-500">
-        暂无推送日志记录
-      </div>
-      <div v-else class="space-y-4">
-        <div v-for="log in deployLogs" :key="log.id" class="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <StatusBadge :status="log.status" />
-              <span v-if="log.exit_code !== null && log.exit_code !== undefined" class="font-mono">
-                Exit Code: {{ log.exit_code }}
-              </span>
-              <span
-                class="rounded px-2 py-0.5 font-medium"
-                :class="
-                  !logsTargetTlsEnabled
-                    ? 'bg-slate-200 text-slate-600'
-                    : log.tls_verified
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : 'bg-amber-100 text-amber-800'
-                "
-              >
-                TLS 校验: {{ !logsTargetTlsEnabled ? '未开启' : log.tls_verified ? '已通过' : '未通过' }}
-              </span>
-            </div>
-            <span class="font-mono text-[11px] text-slate-500 tabular-nums">{{ formatDateTime(log.started_at) }}</span>
-          </div>
-          <div
-            v-if="log.error_message"
-            class="mt-2 rounded px-2.5 py-1.5 break-words"
-            :class="log.status === 'success' ? 'bg-amber-50 text-amber-800' : 'bg-rose-50 text-rose-700'"
-          >
-            {{ log.error_message }}
-          </div>
-          <pre v-if="log.stdout" class="mt-2 max-h-32 overflow-auto rounded bg-slate-900 p-2 font-mono text-[11px] text-emerald-300">{{ log.stdout }}</pre>
-          <pre
-            v-if="log.stderr && log.stderr.trim() !== (log.error_message || '').trim()"
-            class="mt-2 max-h-32 overflow-auto rounded bg-slate-900 p-2 font-mono text-[11px]"
-            :class="log.status === 'success' ? 'text-slate-300' : 'text-rose-300'"
-          >{{ log.stderr }}</pre>
-        </div>
-      </div>
-      <template #footer>
-        <button
-          type="button"
-          class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-          @click="logsModalOpen = false"
-        >
-          关闭
-        </button>
-      </template>
-    </ModalDialog>
+    <DeploymentLogs :target="logTarget" @close="logTarget = null" />
 
     <!-- Quick Bind Certificate Modal -->
     <ModalDialog
@@ -2777,10 +2791,9 @@ onUnmounted(() => {
     <!-- Dirty Draft Host Switch Confirmation -->
     <ConfirmDialog
       :open="dirtySwitchConfirmOpen"
-      title="放弃未保存的 Caddyfile 草稿？"
-      :message="`当前编辑内容尚未保存发布，切换到主机「${pendingSwitchHost?.name || ''}」将丢失草稿。`"
-      confirm-text="丢弃并切换"
-      danger
+      title="保留草稿并切换主机？"
+      :message="`当前编辑内容尚未保存发布，切换到主机「${pendingSwitchHost?.name || ''}」后，草稿只保存在本标签页内存中。`"
+      confirm-text="保留并切换"
       @confirm="confirmSwitchHost"
       @cancel="dirtySwitchConfirmOpen = false"
     />
@@ -2789,7 +2802,7 @@ onUnmounted(() => {
     <ConfirmDialog
       :open="rollbackConfirmOpen"
       title="确认回滚 Caddyfile"
-      :message="`确定要将线上 Caddyfile 回滚至历史快照 v${rollbackTarget?.version ?? ''} 吗？\n系统将重新校验并执行 caddy reload --force。`"
+      :message="`确定要将线上 Caddyfile 回滚至历史快照 v${rollbackTarget?.version ?? ''} 吗？\n系统将核对路径与版本，重新校验并重载。未发布的草稿会保留。`"
       confirm-text="确认回滚并重载"
       :loading="rollingBack"
       @confirm="confirmRollback"

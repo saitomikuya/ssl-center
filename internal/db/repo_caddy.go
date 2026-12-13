@@ -50,11 +50,15 @@ func (d *DB) CreateCaddySnapshot(ctx context.Context, s *model.CaddySnapshot) (i
 	if s.CreatedAt.IsZero() {
 		s.CreatedAt = now
 	}
+	protected, err := d.seal(s.Content, "caddy_snapshots:content")
+	if err != nil {
+		return 0, err
+	}
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO caddy_snapshots (
-			host_id, version, content, sha256, action, summary, reload_ok, reload_output, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, s.HostID, s.Version, s.Content, s.SHA256, s.Action, s.Summary, boolToInt(s.ReloadOK), s.ReloadOutput, formatDBTime(s.CreatedAt))
+			host_id, version, content, sha256, action, summary, reload_ok, reload_output, created_at,publish_state
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, s.HostID, s.Version, protected, s.SHA256, s.Action, s.Summary, boolToInt(s.ReloadOK), s.ReloadOutput, formatDBTime(s.CreatedAt), s.PublishState)
 	if err != nil {
 		return 0, mapSQLiteErr(err)
 	}
@@ -78,13 +82,13 @@ func (d *DB) GetCaddySnapshot(ctx context.Context, id int64) (*model.CaddySnapsh
 		return nil, err
 	}
 	row := sqlDB.QueryRowContext(ctx, `
-		SELECT id, host_id, version, content, sha256, action, summary, reload_ok, reload_output, created_at
+		SELECT id, host_id, version, content, sha256, action, summary, reload_ok, reload_output, created_at,publish_state
 		FROM caddy_snapshots WHERE id = ?
 	`, id)
-	return scanCaddySnapshot(row)
+	return d.scanCaddySnapshot(row)
 }
 
-func (d *DB) ListCaddySnapshotsByHost(ctx context.Context, hostID int64, limit int) ([]model.CaddySnapshot, error) {
+func (d *DB) ListCaddySnapshotsByHost(ctx context.Context, hostID int64, limit int, options ...int64) ([]model.CaddySnapshot, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
@@ -95,11 +99,13 @@ func (d *DB) ListCaddySnapshotsByHost(ctx context.Context, hostID int64, limit i
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := sqlDB.QueryContext(ctx, `
-		SELECT id, host_id, version, content, sha256, action, summary, reload_ok, reload_output, created_at
-		FROM caddy_snapshots WHERE host_id = ?
-		ORDER BY version DESC, id DESC LIMIT ?
-	`, hostID, limit)
+	cols := "content,sha256,action,summary,reload_ok,reload_output"
+	before := int64(0)
+	if len(options) > 0 {
+		cols = "'' AS content,sha256,action,substr(summary,1,120),reload_ok,substr(reload_output,1,240)"
+		before = options[0]
+	}
+	rows, err := sqlDB.QueryContext(ctx, "SELECT id,host_id,version,"+cols+",created_at,publish_state FROM caddy_snapshots WHERE host_id=? AND (?=0 OR id<?) ORDER BY version DESC,id DESC LIMIT ?", hostID, before, before, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +113,7 @@ func (d *DB) ListCaddySnapshotsByHost(ctx context.Context, hostID int64, limit i
 
 	out := make([]model.CaddySnapshot, 0)
 	for rows.Next() {
-		s, err := scanCaddySnapshot(rows)
+		s, err := d.scanCaddySnapshot(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -116,18 +122,39 @@ func (d *DB) ListCaddySnapshotsByHost(ctx context.Context, hostID int64, limit i
 	return out, rows.Err()
 }
 
-func scanCaddySnapshot(r rowScanner) (*model.CaddySnapshot, error) {
+func (d *DB) scanCaddySnapshot(r rowScanner) (*model.CaddySnapshot, error) {
 	var s model.CaddySnapshot
 	var reloadOK int
 	var createdAt string
 	err := r.Scan(
 		&s.ID, &s.HostID, &s.Version, &s.Content, &s.SHA256,
-		&s.Action, &s.Summary, &reloadOK, &s.ReloadOutput, &createdAt,
+		&s.Action, &s.Summary, &reloadOK, &s.ReloadOutput, &createdAt, &s.PublishState,
 	)
 	if err != nil {
 		return nil, mapSQLiteErr(err)
 	}
 	s.ReloadOK = reloadOK != 0
 	s.CreatedAt = parseDBTime(createdAt)
+	s.Content, err = d.unseal(s.Content, "caddy_snapshots:content")
+	if err != nil {
+		return nil, err
+	}
 	return &s, nil
+}
+
+func (d *DB) FinishSnapshot(ctx context.Context, s *model.CaddySnapshot) error {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	conn, err := d.conn()
+	if err != nil {
+		return err
+	}
+	result, err := conn.ExecContext(ctx, `UPDATE caddy_snapshots SET publish_state=?,reload_ok=?,reload_output=? WHERE id=? AND publish_state='publishing'`, s.PublishState, s.ReloadOK, s.ReloadOutput, s.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	return nil
 }

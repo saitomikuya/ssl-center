@@ -218,14 +218,8 @@ func (s *Service) ChangePassword(ctx context.Context, currentSessionID, currentP
 	if err != nil {
 		return fmt.Errorf("hash new password: %w", err)
 	}
-	if err := s.db.SetSetting(ctx, model.SettingAdminPasswordHash, newHash); err != nil {
-		return fmt.Errorf("save new password hash: %w", err)
-	}
-	if err := s.db.SetSetting(ctx, model.SettingMustChangePassword, "false"); err != nil {
-		return fmt.Errorf("clear must_change_password: %w", err)
-	}
-	if currentSessionID != "" {
-		_ = s.db.DeleteOtherSessions(ctx, currentSessionID)
+	if err := s.db.ChangePassword(ctx, currentSessionID, storedHash, newHash); err != nil {
+		return fmt.Errorf("save new password and revoke other sessions: %w", err)
 	}
 
 	_, _ = s.db.CreateAuditEvent(ctx, &model.AuditEvent{

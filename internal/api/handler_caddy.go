@@ -132,7 +132,12 @@ func (h *CaddyHandler) Snapshots(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	list, err := h.mgr.Snapshots(r.Context(), hostID, limit)
+	var options []int64
+	if r.URL.Query().Get("summary") == "1" {
+		before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+		options = []int64{before}
+	}
+	list, err := h.mgr.Snapshots(r.Context(), hostID, limit, options...)
 	if err != nil {
 		mapCaddyError(w, err)
 		return
@@ -174,7 +179,11 @@ func (h *CaddyHandler) Rollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.mgr.Rollback(r.Context(), hostID, snapID, ClientIPFromContext(r.Context()))
+	var expected []string
+	if r.URL.Query().Has("expected_sha256") {
+		expected = []string{r.URL.Query().Get("expected_sha256"), r.URL.Query().Get("expected_path")}
+	}
+	res, err := h.mgr.Rollback(r.Context(), hostID, snapID, ClientIPFromContext(r.Context()), expected...)
 	if err != nil {
 		mapCaddyError(w, err)
 		return
@@ -212,6 +221,8 @@ func mapCaddyError(w http.ResponseWriter, err error) {
 		Fail(w, http.StatusConflict, CodeCaddyfileConflict, ce.Error(), ce.Details)
 	case errors.As(err, &ve):
 		Fail(w, http.StatusUnprocessableEntity, CodeCaddyValidateFailed, ve.Error(), ve.Details)
+	case errors.Is(err, db.ErrPendingRecovery), errors.Is(err, db.ErrBusy):
+		MapDBError(w, err)
 	case errors.Is(err, db.ErrNotFound):
 		Fail(w, http.StatusNotFound, CodeNotFound, "Resource not found", nil)
 	case errors.Is(err, os.ErrNotExist):

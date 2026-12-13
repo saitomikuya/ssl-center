@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   KeyRound,
@@ -13,6 +13,8 @@ import {
 } from 'lucide-vue-next'
 import { clearAuthState } from '@/stores/auth'
 import { toastState } from '@/stores/toast'
+import { clearDrafts, caddyDrafts } from '@/stores/drafts'
+import { ApiError } from '@/api/client'
 import { logout } from '@/api/auth'
 import { showToast } from '@/stores/toast'
 
@@ -36,18 +38,41 @@ const currentTitle = computed(() => {
   return 'SSL Center'
 })
 
+const logoutError = ref('')
+const menuButton = ref<HTMLButtonElement>()
+const navigation = ref<HTMLElement>()
+const desktop = window.matchMedia('(min-width: 1024px)')
+function onResize() { if (desktop.matches) mobileOpen.value = false }
+desktop.addEventListener('change', onResize)
+onBeforeUnmount(() => desktop.removeEventListener('change', onResize))
+watch(mobileOpen, async (open) => {
+  await nextTick()
+  if (open) navigation.value?.querySelector<HTMLElement>('a[aria-current],a')?.focus()
+  else if (!desktop.matches) menuButton.value?.focus()
+})
+
 async function handleLogout() {
+  if (loggingOut.value) return
+  if (caddyDrafts.size && !window.confirm('退出后将清除本页未发布的配置草稿，确定退出吗？')) return
   loggingOut.value = true
+  logoutError.value = ''
+  let expired = false
   try {
-    await logout()
-  } catch {
-    // ignore logout error, clear local state anyway
+    const result = await logout()
+    if (!result.logged_out) throw new Error()
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) expired = true
+    else {
+      logoutError.value = '未能确认会话已撤销，请检查网络后重试退出。'
+      return
+    }
   } finally {
-    clearAuthState()
     loggingOut.value = false
-    showToast('info', '已安全退出登录')
-    await router.push('/login')
   }
+  clearDrafts()
+  clearAuthState()
+  showToast('info', expired ? '登录会话已过期' : '已退出登录')
+  await router.replace('/login')
 }
 </script>
 
@@ -62,8 +87,10 @@ async function handleLogout() {
 
     <!-- Sidebar -->
     <aside
-      class="fixed inset-y-0 left-0 z-40 flex w-64 flex-col border-r border-slate-200 bg-white transition-transform duration-200 lg:sticky lg:top-0 lg:h-screen lg:shrink-0 lg:translate-x-0"
-      :class="mobileOpen ? 'translate-x-0' : '-translate-x-full'"
+      id="navigation" ref="navigation"
+      @keydown.esc="mobileOpen = false"
+      class="fixed inset-y-0 left-0 z-40 flex w-64 flex-col border-r border-slate-200 bg-white transition-transform duration-200 lg:transition-none lg:sticky lg:top-0 lg:h-screen lg:shrink-0 lg:translate-x-0"
+      :class="mobileOpen ? 'translate-x-0' : 'invisible -translate-x-full lg:visible'"
     >
       <div class="flex h-16 shrink-0 items-center justify-between border-b border-slate-200 px-5">
         <router-link to="/" class="flex items-center gap-2.5">
@@ -77,14 +104,14 @@ async function handleLogout() {
         </router-link>
         <button
           type="button"
-          class="rounded-lg p-1 text-slate-400 hover:bg-slate-100 lg:hidden"
+          aria-label="收起导航" class="rounded-lg p-1 text-slate-400 hover:bg-slate-100 lg:hidden"
           @click="mobileOpen = false"
         >
           <X class="h-5 w-5" />
         </button>
       </div>
 
-      <nav class="flex-1 space-y-1 overflow-y-auto px-3 py-4">
+      <nav aria-label="主导航" class="flex-1 space-y-1 overflow-y-auto px-3 py-4">
         <router-link
           v-for="item in navItems"
           :key="item.path"
@@ -107,6 +134,7 @@ async function handleLogout() {
       </nav>
 
       <div class="shrink-0 border-t border-slate-200 p-3">
+        <p v-if="logoutError" role="alert" class="mb-2 rounded-lg bg-rose-50 p-3 text-xs text-rose-800">{{ logoutError }}</p>
         <button
           type="button"
           class="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium text-slate-600 transition hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
@@ -120,7 +148,7 @@ async function handleLogout() {
     </aside>
 
     <!-- Main area -->
-    <div class="flex min-w-0 flex-1 flex-col">
+    <div :inert="mobileOpen" class="flex min-w-0 flex-1 flex-col">
       <!-- Maintenance banner -->
       <div
         v-if="toastState.maintenanceActive"
@@ -135,7 +163,7 @@ async function handleLogout() {
           <button
             type="button"
             class="rounded-lg p-1.5 text-slate-600 hover:bg-slate-100"
-            @click="mobileOpen = true"
+            ref="menuButton" aria-label="打开导航" aria-controls="navigation" :aria-expanded="mobileOpen" @click="mobileOpen = true"
           >
             <Menu class="h-5 w-5" />
           </button>
@@ -143,7 +171,7 @@ async function handleLogout() {
         </div>
       </header>
 
-      <main class="flex-1 px-4 py-6 sm:px-6 lg:px-8">
+      <main class="min-w-0 flex-1 px-3 py-4 sm:py-6 sm:px-6 lg:px-8">
         <div class="mx-auto max-w-7xl">
           <slot />
         </div>

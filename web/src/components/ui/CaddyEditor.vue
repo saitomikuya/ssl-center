@@ -140,14 +140,14 @@ const caddyLanguage = StreamLanguage.define({
 })
 
 const caddyHighlight = HighlightStyle.define([
-  { tag: tags.comment, color: '#64748b', fontStyle: 'italic' },
+  { tag: tags.comment, color: '#516074', fontStyle: 'italic' },
   { tag: tags.keyword, color: '#4f46e5', fontWeight: '600' },
-  { tag: tags.string, color: '#059669' },
-  { tag: tags.typeName, color: '#0284c7', fontWeight: '600' },
-  { tag: tags.labelName, color: '#d97706', fontWeight: '500' },
+  { tag: tags.string, color: '#047857' },
+  { tag: tags.typeName, color: '#0369a1', fontWeight: '600' },
+  { tag: tags.labelName, color: '#a14204', fontWeight: '500' },
   { tag: tags.variableName, color: '#7c3aed' },
-  { tag: tags.number, color: '#ea580c' },
-  { tag: tags.atom, color: '#0d9488' },
+  { tag: tags.number, color: '#b53909' },
+  { tag: tags.atom, color: '#0f766e' },
   { tag: tags.propertyName, color: '#1e293b' },
   { tag: tags.punctuation, color: '#475569', fontWeight: '600' },
 ])
@@ -236,6 +236,7 @@ onMounted(() => {
   const state = EditorState.create({
     doc: props.modelValue,
     extensions: [
+      EditorView.contentAttributes.of({ 'aria-label': 'Caddyfile 配置编辑器' }),
       basicSetup,
       caddyLanguage,
       syntaxHighlighting(caddyHighlight),

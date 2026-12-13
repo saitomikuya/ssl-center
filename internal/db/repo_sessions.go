@@ -123,3 +123,31 @@ func (d *DB) DeleteExpiredSessions(ctx context.Context, now time.Time) (int64, e
 	n, _ := res.RowsAffected()
 	return n, nil
 }
+
+func (d *DB) ChangePassword(ctx context.Context, keepID, oldHash, newHash string) error {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	conn, err := d.conn()
+	if err != nil {
+		return err
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, "UPDATE settings SET value=?,updated_at=CURRENT_TIMESTAMP WHERE key=? AND value=?", newHash, model.SettingAdminPasswordHash, oldHash)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO settings(key,value) VALUES(?,'false') ON CONFLICT(key) DO UPDATE SET value='false',updated_at=CURRENT_TIMESTAMP", model.SettingMustChangePassword); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE id<>?", keepID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

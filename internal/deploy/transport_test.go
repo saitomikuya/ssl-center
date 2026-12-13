@@ -168,21 +168,15 @@ func TestSSHTransport_PosixRenameFallback(t *testing.T) {
 	if err := tr.WriteFileAtomic(ctx, host, "/etc/caddy/certs/fullchain.pem", []byte("INITIAL"), 0o644); err != nil {
 		t.Fatalf("initial WriteFileAtomic: %v", err)
 	}
-	// Overwrite existing file -> PosixRename returns ErrSSHFxOpUnsupported -> fallback Remove+Rename
-	if err := tr.WriteFileAtomic(ctx, host, "/etc/caddy/certs/fullchain.pem", []byte("REPLACED"), 0o644); err != nil {
-		t.Fatalf("fallback WriteFileAtomic overwrite: %v", err)
+	// Without atomic replace, preserving the old file has priority.
+	if err := tr.WriteFileAtomic(ctx, host, "/etc/caddy/certs/fullchain.pem", []byte("REPLACED"), 0644); err == nil {
+		t.Fatal("expected safe refusal")
+	}
+	got, err := tr.ReadFile(ctx, host, "/etc/caddy/certs/fullchain.pem")
+	if err != nil || string(got) != "INITIAL" {
+		t.Fatalf("original file damaged: %q %v", got, err)
 	}
 
-	got, err := tr.ReadFile(ctx, host, "/etc/caddy/certs/fullchain.pem")
-	if err != nil {
-		t.Fatalf("ReadFile after fallback: %v", err)
-	}
-	if string(got) != "REPLACED" {
-		t.Fatalf("content = %q, want REPLACED", string(got))
-	}
-	if !strings.Contains(logBuf.String(), "posix-rename unsupported") {
-		t.Fatalf("expected fallback warning in log, got: %s", logBuf.String())
-	}
 }
 
 func TestSSHTransport_WriteFileInPlacePreservesInode(t *testing.T) {

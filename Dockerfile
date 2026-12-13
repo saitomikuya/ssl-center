@@ -11,7 +11,8 @@ FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY . .
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
 COPY --from=web-builder /src/internal/web/dist ./internal/web/dist
 ARG TARGETOS=linux
 ARG TARGETARCH

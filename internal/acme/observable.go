@@ -101,6 +101,8 @@ type StageTracker struct {
 	redactWriter *appcrypto.RedactingWriter
 	lineSink     *jobLineSink
 	closed       bool
+	flushed      int
+	flushTimer   *time.Timer
 }
 
 type jobLineSink struct {
@@ -203,7 +205,18 @@ func (t *StageTracker) emitRedactedLine(line string) {
 	t.logs.WriteString(line)
 	t.logs.WriteByte('\n')
 	t.job.Logs = t.logs.String()
-	_ = t.db.AppendCertJobLog(context.Background(), t.job.ID, line+"\n")
+	if t.logs.Len()-t.flushed >= 4096 {
+		t.flushLogsLocked()
+	} else if t.flushTimer == nil {
+		t.flushTimer = time.AfterFunc(250*time.Millisecond, func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.flushTimer = nil
+			if !t.closed {
+				t.flushLogsLocked()
+			}
+		})
+	}
 
 	if t.broker != nil {
 		t.broker.Publish(t.job.ID, model.CertJobSSEEvent{
@@ -211,8 +224,8 @@ func (t *StageTracker) emitRedactedLine(line string) {
 			JobID:        t.job.ID,
 			Status:       t.job.Status,
 			CurrentStage: t.job.CurrentStage,
-			LogLine:      line,
-			Timestamp:    time.Now().UTC(),
+			LogLine:      line, Offset: t.logs.Len(),
+			Timestamp: time.Now().UTC(),
 		})
 	}
 }
@@ -366,10 +379,22 @@ func (t *StageTracker) flushWriterLocked() {
 	if t.lineSink != nil {
 		t.lineSink.flushRemainder()
 	}
+	if t.flushTimer != nil {
+		t.flushTimer.Stop()
+	}
 	t.closed = true
 }
 
+func (t *StageTracker) flushLogsLocked() {
+	if t.flushed >= t.logs.Len() {
+		return
+	}
+	if err := t.db.AppendCertJobLog(context.Background(), t.job.ID, t.logs.String()[t.flushed:]); err == nil {
+		t.flushed = t.logs.Len()
+	}
+}
 func (t *StageTracker) syncJobFieldsLocked() {
+	t.flushed = t.logs.Len()
 	b, _ := json.Marshal(t.stages)
 	t.job.StagesJSON = string(b)
 	t.job.Logs = t.logs.String()
@@ -387,7 +412,7 @@ func (t *StageTracker) publishLocked(evtType, logLine, errMsg string) {
 		Status:       t.job.Status,
 		CurrentStage: t.job.CurrentStage,
 		Stages:       stagesCopy,
-		LogLine:      logLine,
+		LogLine:      logLine, Offset: t.logs.Len(),
 		ErrorMessage: errMsg,
 		Timestamp:    time.Now().UTC(),
 	})
@@ -405,6 +430,7 @@ func stageIndex(stage string) int {
 // ObservableDNSProvider wraps a challenge.Provider to record write_dns_txt, wait_propagation,
 // and ca_validate stage transitions plus redacted logs, and enforces authoritative + recursive DNS checks.
 type ObservableDNSProvider struct {
+	ctx     context.Context
 	inner   challenge.Provider
 	tracker *StageTracker
 	propCfg PropagationConfig
@@ -417,7 +443,7 @@ type ObservableDNSProvider struct {
 // NewObservableDNSProvider wraps inner with stage tracking and propagation configuration.
 func NewObservableDNSProvider(inner challenge.Provider, tracker *StageTracker, propCfg PropagationConfig) *ObservableDNSProvider {
 	return &ObservableDNSProvider{
-		inner:   inner,
+		inner: inner, ctx: context.Background(),
 		tracker: tracker,
 		propCfg: propCfg.withDefaults(),
 	}
@@ -434,6 +460,9 @@ func (p *ObservableDNSProvider) Present(domain, token, keyAuth string) error {
 		p.tracker.EnterStage(model.StageWriteDNSTXT, fmt.Sprintf("Writing TXT record for %s", domain))
 	}
 
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
 	info := dns01.GetChallengeInfo(domain, keyAuth)
 	if p.tracker != nil {
 		p.tracker.Logf("Presenting DNS-01 TXT record: domain=%s fqdn=%s", domain, dns01.UnFqdn(info.EffectiveFQDN))
@@ -489,7 +518,10 @@ func (p *ObservableDNSProvider) PreCheck(domain, fqdn, value string, authCheck d
 		p.tracker.EnterStage(model.StageWaitPropagation, fmt.Sprintf("Waiting for DNS propagation of %s", dns01.UnFqdn(fqdn)))
 	}
 
-	ok, err := WaitDNSPropagation(context.Background(), p.propCfg, fqdn, value, authCheck, p.tracker)
+	ok, err := WaitDNSPropagation(p.ctx, p.propCfg, fqdn, value, authCheck, p.tracker)
+	if err != nil {
+		return true, err
+	}
 	if err != nil || !ok {
 		return false, err
 	}
@@ -522,6 +554,9 @@ func WaitDNSPropagation(ctx context.Context, cfg PropagationConfig, fqdn, expect
 
 	attempt := 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		attempt++
 		authOK := true
 		if cfg.CheckAuthoritative && authCheck != nil {
@@ -536,21 +571,36 @@ func WaitDNSPropagation(ctx context.Context, cfg PropagationConfig, fqdn, expect
 		}
 
 		recSuccess := 0
+		type observation struct {
+			resolver string
+			ok       bool
+			err      error
+		}
+		results := make(chan observation, len(cfg.RecursiveResolvers))
+		lookupCtx, cancel := context.WithDeadline(ctx, minTime(deadline, time.Now().Add(5*time.Second)))
 		for _, resolver := range cfg.RecursiveResolvers {
-			qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			txts, err := cfg.LookupTXT(qCtx, resolver, fqdn)
-			cancel()
-			if err == nil && containsTXTValue(txts, expectedValue) {
-				recSuccess++
-			} else if tracker != nil {
-				if err != nil {
-					tracker.Logf("Propagation attempt #%d resolver %s lookup error: %v", attempt, resolver, err)
-				} else {
-					tracker.Logf("Propagation attempt #%d resolver %s returned %d TXT record(s), waiting for target", attempt, resolver, len(txts))
+			go func() {
+				txts, err := cfg.LookupTXT(lookupCtx, resolver, fqdn)
+				results <- observation{resolver, err == nil && containsTXTValue(txts, expectedValue), err}
+			}()
+		}
+	collect:
+		for left := len(cfg.RecursiveResolvers); left > 0; left-- {
+			select {
+			case <-lookupCtx.Done():
+				break collect
+			case o := <-results:
+				if o.ok {
+					recSuccess++
+				} else if tracker != nil && o.err != nil {
+					tracker.Logf("Propagation attempt #%d resolver %s lookup error: %v", attempt, o.resolver, o.err)
+				}
+				if recSuccess >= requiredRec || recSuccess+left-1 < requiredRec {
+					break collect
 				}
 			}
 		}
-
+		cancel()
 		if authOK && recSuccess >= requiredRec {
 			if tracker != nil {
 				tracker.Logf("DNS propagation succeeded for %s (authoritative=%v, recursive=%d/%d)",
@@ -567,7 +617,7 @@ func WaitDNSPropagation(ctx context.Context, cfg PropagationConfig, fqdn, expect
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
-		case <-time.After(cfg.Interval):
+		case <-time.After(min(cfg.Interval, time.Until(deadline))):
 		}
 	}
 }
@@ -579,4 +629,11 @@ func containsTXTValue(records []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }

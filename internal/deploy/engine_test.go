@@ -64,6 +64,7 @@ func seedCertWithFiles(t *testing.T, database *db.DB, cipher *crypto.Cipher, dom
 	t.Helper()
 	ctx := context.Background()
 
+	database.AttachCipher(cipher)
 	caKeyEnc, err := cipher.Encrypt("fake-acme-key", "ca_accounts:acme_key_enc")
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +95,7 @@ func seedCertWithFiles(t *testing.T, database *db.DB, cipher *crypto.Cipher, dom
 		t.Fatal(err)
 	}
 
-	certDir := filepath.Join(t.TempDir(), "cert_1")
+	certDir := filepath.Join(filepath.Dir(database.DBPath()), "certs", "cert_1")
 	if err := os.MkdirAll(certDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -180,6 +181,15 @@ func tlsServerCertPEMAndFP(t *testing.T, ts *httptest.Server) (certPEM []byte, f
 	return certPEM, fp
 }
 
+func tlsServerKey(t *testing.T, ts *httptest.Server) []byte {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(ts.TLS.Certificates[0].PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+}
+
 func splitHostPortInt(t *testing.T, addr string) (string, int) {
 	t.Helper()
 	host, portStr, err := net.SplitHostPort(strings.TrimPrefix(addr, "https://"))
@@ -219,7 +229,7 @@ func TestTLSVerify_MatchAndMismatch(t *testing.T) {
 	defer tsMismatch.Close()
 
 	matchPEM, matchFP := tlsServerCertPEMAndFP(t, tsMatch)
-	_, privPEM, _ := generateSelfSignedCertPEM(t, "app.example.com")
+	privPEM := tlsServerKey(t, tsMatch)
 
 	cert := seedCertWithFiles(t, database, cipher, "app.example.com", matchPEM, privPEM, matchFP)
 
@@ -314,7 +324,7 @@ func TestFanoutCertificate_PerTargetIsolation(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer ts.Close()
 	matchPEM, matchFP := tlsServerCertPEMAndFP(t, ts)
-	_, privPEM, _ := generateSelfSignedCertPEM(t, "multi.example.com")
+	privPEM := tlsServerKey(t, ts)
 	cert := seedCertWithFiles(t, database, cipher, "multi.example.com", matchPEM, privPEM, matchFP)
 
 	priv1, pub1 := generateClientSSHKeyPair(t, "")
@@ -482,6 +492,9 @@ func TestEngine_LocalDirAdminAPIAndWebhookReload(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		if r.Header.Get("Cache-Control") != "must-revalidate" {
+			t.Error("Caddy reload did not request revalidation")
+		}
 		adminContentType = r.Header.Get("Content-Type")
 		b, _ := io.ReadAll(r.Body)
 		adminBody = string(b)
@@ -519,6 +532,28 @@ func TestEngine_LocalDirAdminAPIAndWebhookReload(t *testing.T) {
 	}
 	if log1.Status != model.JobStatusSuccess || adminContentType != "text/caddyfile" || !strings.Contains(adminBody, "local.example.com") {
 		t.Fatalf("unexpected admin api call: ct=%q body=%q log=%+v", adminContentType, adminBody, log1)
+	}
+
+	adminBody = ""
+	if err := os.Remove(caddyfilePath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.DeployTarget(ctx, depAdmin.ID, model.TriggerManual); err == nil || adminBody != "" {
+		t.Fatal("missing config submitted to /load")
+	}
+	if err := database.CheckRecovery(ctx, localHost.ID, 0); err != nil {
+		t.Fatalf("missing config left a rollback journal: %v", err)
+	}
+	for _, bad := range []string{"", "{}", "   ", "null"} {
+		if err := os.WriteFile(caddyfilePath, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engine.DeployTarget(ctx, depAdmin.ID, model.TriggerManual); err == nil || adminBody != "" {
+			t.Fatal("empty config entered /load")
+		}
+		if err := database.CheckRecovery(ctx, localHost.ID, 0); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	depHook := &model.Deployment{
@@ -569,7 +604,7 @@ func TestTLSVerify_InitialDeploySoftWarningThenStrict(t *testing.T) {
 	defer tsMismatch.Close()
 
 	matchPEM, matchFP := tlsServerCertPEMAndFP(t, tsMatch)
-	_, privPEM, _ := generateSelfSignedCertPEM(t, "initial.example.com")
+	privPEM := tlsServerKey(t, tsMatch)
 	cert := seedCertWithFiles(t, database, cipher, "initial.example.com", matchPEM, privPEM, matchFP)
 
 	privSSH, pubSSH := generateClientSSHKeyPair(t, "")
@@ -619,6 +654,10 @@ func TestTLSVerify_InitialDeploySoftWarningThenStrict(t *testing.T) {
 	}
 	if depAfterFirst.LastStatus != model.JobStatusSuccess || depAfterFirst.LastDeployedAt == nil || depAfterFirst.LastCertFingerprint != "" || depAfterFirst.LastError == "" {
 		t.Fatalf("unexpected deployment state after initial soft deploy: %+v", depAfterFirst)
+	}
+	rows, err := database.DeploymentOverviews(ctx, cert.ID, 0)
+	if err != nil || len(rows) != 1 || rows[0].Deployment.SyncState != "awaiting_verification" {
+		t.Fatalf("incorrect first deploy status: %v %v", rows, err)
 	}
 	for _, ev := range notifier.Events() {
 		if ev.Event == model.WebhookEventDeployFailed {

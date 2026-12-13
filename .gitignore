@@ -16,9 +16,20 @@ data/
 bin/
 tmp/
 web/node_modules/
+scripts/node_modules/
+scripts/__pycache__/
 internal/web/dist/
 
 # Internal design / planning docs & local test archives
 docs/PRD.md
 docs/API_CONTRACT.md
 ACME_*.tar.gz
+
+# Private legacy installations and local review fixtures
+ACME_*/
+*.tar.gz
+*.sslbackup
+*.age
+*.sqlite*
+web/test-results/
+web/playwright-report/

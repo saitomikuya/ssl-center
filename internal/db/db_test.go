@@ -25,7 +25,7 @@ func openTestDB(t *testing.T) (*DB, string) {
 	return d, dir
 }
 
-func TestSchema12TablesPragmasAndLocalHost(t *testing.T) {
+func TestVersionedSchemaPragmasAndLocalHost(t *testing.T) {
 	d, _ := openTestDB(t)
 	ctx := context.Background()
 
@@ -53,7 +53,7 @@ func TestSchema12TablesPragmasAndLocalHost(t *testing.T) {
 	want := []string{
 		"audit_events", "ca_accounts", "caddy_snapshots", "cert_jobs",
 		"certificates", "deploy_logs", "deployments", "dns_credentials",
-		"hosts", "sessions", "settings", "webhooks",
+		"hosts", "sessions", "settings", "webhook_deliveries", "webhooks",
 	}
 	if len(tables) != len(want) {
 		t.Fatalf("table count = %d (%v), want %d (%v)", len(tables), tables, len(want), want)
@@ -75,8 +75,8 @@ func TestSchema12TablesPragmasAndLocalHost(t *testing.T) {
 	if fk != 1 {
 		t.Fatalf("foreign_keys = %d, want 1", fk)
 	}
-	if userVer != 1 {
-		t.Fatalf("user_version = %d, want 1", userVer)
+	if userVer != SchemaVersion {
+		t.Fatalf("user_version = %d, want %d", userVer, SchemaVersion)
 	}
 
 	// Default settings check
@@ -101,7 +101,7 @@ func TestSchema12TablesPragmasAndLocalHost(t *testing.T) {
 	}
 }
 
-func TestAll12TableCRUDAndConstraints(t *testing.T) {
+func TestTableCRUDAndConstraints(t *testing.T) {
 	d, _ := openTestDB(t)
 	ctx := context.Background()
 

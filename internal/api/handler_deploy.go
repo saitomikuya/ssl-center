@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"ssl-center/internal/crypto"
 	"ssl-center/internal/db"
 	"ssl-center/internal/deploy"
 	"ssl-center/internal/model"
@@ -18,8 +19,9 @@ import (
 
 // DeployHandler serves certificate deployment and push endpoints.
 type DeployHandler struct {
-	db     *db.DB
-	engine model.DeployTrigger
+	db       *db.DB
+	engine   model.DeployTrigger
+	redactor *crypto.SecretRedactor
 }
 
 // NewDeployHandler constructs a DeployHandler.
@@ -37,28 +39,15 @@ func (h *DeployHandler) ListCertDeployments(w http.ResponseWriter, r *http.Reque
 		Fail(w, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
 		return
 	}
-	cert, err := h.db.GetCertificate(r.Context(), certID)
+	_, err = h.db.GetCertificate(r.Context(), certID)
 	if err != nil {
 		MapDBError(w, err)
 		return
 	}
-	deps, err := h.db.ListDeploymentsByCertificate(r.Context(), certID)
+	out, err := deploymentList(r, h.db, certID, 0)
 	if err != nil {
 		MapDBError(w, err)
 		return
-	}
-
-	hostsCache := make(map[int64]*model.Host)
-	out := make([]model.DeploymentDTO, 0, len(deps))
-	for i := range deps {
-		host, ok := hostsCache[deps[i].HostID]
-		if !ok {
-			if got, hErr := h.db.GetHost(r.Context(), deps[i].HostID); hErr == nil {
-				host = got
-			}
-			hostsCache[deps[i].HostID] = host
-		}
-		out = append(out, deploymentToDTO(&deps[i], cert.Domain, host))
 	}
 	OK(w, out)
 }
@@ -225,6 +214,9 @@ func (h *DeployHandler) CreateDeployment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if h.redactor != nil && dep.ReloadWebhookURL != "" {
+		h.redactor.Add(dep.ReloadWebhookURL)
+	}
 	h.auditDeployment(r, "deployment.created", dep, "Deployment target created")
 	Created(w, deploymentToDTO(dep, cert.Domain, host))
 }
@@ -236,6 +228,12 @@ func (h *DeployHandler) UpdateDeployment(w http.ResponseWriter, r *http.Request)
 		Fail(w, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
 		return
 	}
+	release, err := h.db.Operations.Acquire(r.Context(), "deployment", id, false)
+	if err != nil {
+		MapDBError(w, err)
+		return
+	}
+	defer release()
 	existing, err := h.db.GetDeployment(r.Context(), id)
 	if err != nil {
 		MapDBError(w, err)
@@ -320,7 +318,8 @@ func (h *DeployHandler) UpdateDeployment(w http.ResponseWriter, r *http.Request)
 	if req.ReloadCommand != nil {
 		existing.ReloadCommand = strings.TrimSpace(*req.ReloadCommand)
 	}
-	if req.ReloadWebhookURL != nil {
+	oldURL := existing.ReloadWebhookURL
+	if req.ReloadWebhookURL != nil && strings.TrimSpace(*req.ReloadWebhookURL) != maskedEndpoint(oldURL) {
 		existing.ReloadWebhookURL = strings.TrimSpace(*req.ReloadWebhookURL)
 	}
 
@@ -359,6 +358,13 @@ func (h *DeployHandler) UpdateDeployment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if saved, e := h.db.GetDeployment(r.Context(), id); e == nil {
+		existing = saved
+	}
+	if h.redactor != nil && oldURL != existing.ReloadWebhookURL {
+		h.redactor.Remove(oldURL)
+		h.redactor.Add(existing.ReloadWebhookURL)
+	}
 	h.auditDeployment(r, "deployment.updated", existing, "Deployment target updated")
 	OK(w, deploymentToDTO(existing, cert.Domain, host))
 }
@@ -370,9 +376,19 @@ func (h *DeployHandler) DeleteDeployment(w http.ResponseWriter, r *http.Request)
 		Fail(w, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
 		return
 	}
+	release, err := h.db.Operations.Acquire(r.Context(), "deployment", id, false)
+	if err != nil {
+		MapDBError(w, err)
+		return
+	}
+	defer release()
 	existing, err := h.db.GetDeployment(r.Context(), id)
 	if err != nil {
 		MapDBError(w, err)
+		return
+	}
+	if existing.RecoveryPending {
+		MapDBError(w, db.ErrPendingRecovery)
 		return
 	}
 	if err := h.db.DeleteDeployment(r.Context(), id); err != nil {
@@ -380,6 +396,9 @@ func (h *DeployHandler) DeleteDeployment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if h.redactor != nil {
+		h.redactor.Remove(existing.ReloadWebhookURL)
+	}
 	h.auditDeployment(r, "deployment.deleted", existing, "Deployment target deleted")
 	OK(w, map[string]any{"deleted": true})
 }
@@ -440,7 +459,7 @@ func (h *DeployHandler) ListDeploymentLogs(w http.ResponseWriter, r *http.Reques
 		limit = n
 	}
 
-	logs, err := h.db.ListDeployLogsByDeployment(r.Context(), id, limit)
+	logs, err := h.db.ListDeployLogsByDeployment(r.Context(), id, limit, summaryOptions(r)...)
 	if err != nil {
 		MapDBError(w, err)
 		return
@@ -526,7 +545,7 @@ func deploymentToDTO(dep *model.Deployment, certDomain string, host *model.Host)
 		hostMode = host.Mode
 	}
 	return model.DeploymentDTO{
-		ID:                  dep.ID,
+		ID: dep.ID, SyncState: dep.SyncState, RecoveryPending: dep.RecoveryPending,
 		CertificateID:       dep.CertificateID,
 		CertDomain:          certDomain,
 		HostID:              dep.HostID,
@@ -542,7 +561,7 @@ func deploymentToDTO(dep *model.Deployment, certDomain string, host *model.Host)
 		KeyFileMode:         dep.KeyFileMode,
 		ReloadMode:          dep.ReloadMode,
 		ReloadCommand:       dep.ReloadCommand,
-		ReloadWebhookURL:    dep.ReloadWebhookURL,
+		ReloadWebhookURL:    maskedEndpoint(dep.ReloadWebhookURL),
 		TLSVerifyEnabled:    dep.TLSVerifyEnabled,
 		TLSVerifyHost:       dep.TLSVerifyHost,
 		TLSVerifyPort:       dep.TLSVerifyPort,
@@ -554,4 +573,64 @@ func deploymentToDTO(dep *model.Deployment, certDomain string, host *model.Host)
 		CreatedAt:           dep.CreatedAt,
 		UpdatedAt:           dep.UpdatedAt,
 	}
+}
+
+func deploymentList(r *http.Request, d *db.DB, certID, hostID int64) ([]model.DeploymentDTO, error) {
+	rows, err := d.DeploymentOverviews(r.Context(), certID, hostID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.DeploymentDTO, 0, len(rows))
+	for _, row := range rows {
+		dto := deploymentToDTO(row.Deployment, row.Domain, &row.Host)
+		dto.PathConflict = row.PathConflict
+		out = append(out, dto)
+	}
+	return out, nil
+}
+
+func (h *DeployHandler) RecoverDeployment(w http.ResponseWriter, r *http.Request) {
+	id, err := URLParamInt64(r, "id")
+	if err != nil {
+		Fail(w, 400, CodeBadRequest, err.Error(), nil)
+		return
+	}
+	engine, ok := h.engine.(interface {
+		RecoverTarget(context.Context, int64) error
+	})
+	if !ok {
+		Fail(w, 503, CodeInternalError, "部署恢复服务不可用", nil)
+		return
+	}
+	if err := engine.RecoverTarget(r.Context(), id); err != nil {
+		MapDBError(w, err)
+		return
+	}
+	if dep, err := h.db.GetDeployment(r.Context(), id); err == nil {
+		h.auditDeployment(r, "deployment.recovered", dep, "Restored previous deployment files")
+	}
+	OK(w, map[string]bool{"recovered": true})
+}
+
+func (h *DeployHandler) GetDeploymentLog(w http.ResponseWriter, r *http.Request) {
+	id, err := URLParamInt64(r, "id")
+	if err != nil {
+		Fail(w, 400, CodeBadRequest, err.Error(), nil)
+		return
+	}
+	logID, err := URLParamInt64(r, "logId")
+	if err != nil {
+		Fail(w, 400, CodeBadRequest, err.Error(), nil)
+		return
+	}
+	entry, err := h.db.GetDeployLog(r.Context(), logID)
+	if err != nil {
+		MapDBError(w, err)
+		return
+	}
+	if entry.DeploymentID != id {
+		MapDBError(w, db.ErrNotFound)
+		return
+	}
+	OK(w, entry)
 }

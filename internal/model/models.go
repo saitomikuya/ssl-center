@@ -178,6 +178,8 @@ type DNSCredential struct {
 
 // Certificate maps to table `certificates`.
 type Certificate struct {
+	NeedsReview            bool       `json:"needs_review"`
+	ConfigVersion          int64      `json:"config_version"`
 	ID                     int64      `json:"id"`
 	Name                   string     `json:"name"`
 	Domain                 string     `json:"domain"`
@@ -235,6 +237,8 @@ type Host struct {
 
 // Deployment maps to table `deployments`.
 type Deployment struct {
+	SyncState           string     `json:"sync_state"`
+	RecoveryPending     bool       `json:"recovery_pending"`
 	ID                  int64      `json:"id"`
 	CertificateID       int64      `json:"certificate_id"`
 	HostID              int64      `json:"host_id"`
@@ -277,25 +281,27 @@ type CertJob struct {
 
 // DeployLog maps to table `deploy_logs`.
 type DeployLog struct {
-	ID            int64      `json:"id"`
-	DeploymentID  int64      `json:"deployment_id"`
-	CertificateID int64      `json:"certificate_id"`
-	HostID        int64      `json:"host_id"`
-	CertJobID     *int64     `json:"cert_job_id,omitempty"`
-	TriggerType   string     `json:"trigger_type"`
-	Status        string     `json:"status"`
-	ExitCode      *int       `json:"exit_code,omitempty"`
-	Stdout        string     `json:"stdout"`
-	Stderr        string     `json:"stderr"`
-	TLSVerified   bool       `json:"tls_verified"`
-	TLSObservedFP string     `json:"tls_observed_fp"`
-	ErrorMessage  string     `json:"error_message"`
-	StartedAt     time.Time  `json:"started_at"`
-	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+	ExpectedFingerprint string     `json:"expected_fingerprint,omitempty"`
+	ID                  int64      `json:"id"`
+	DeploymentID        int64      `json:"deployment_id"`
+	CertificateID       int64      `json:"certificate_id"`
+	HostID              int64      `json:"host_id"`
+	CertJobID           *int64     `json:"cert_job_id,omitempty"`
+	TriggerType         string     `json:"trigger_type"`
+	Status              string     `json:"status"`
+	ExitCode            *int       `json:"exit_code,omitempty"`
+	Stdout              string     `json:"stdout"`
+	Stderr              string     `json:"stderr"`
+	TLSVerified         bool       `json:"tls_verified"`
+	TLSObservedFP       string     `json:"tls_observed_fp"`
+	ErrorMessage        string     `json:"error_message"`
+	StartedAt           time.Time  `json:"started_at"`
+	FinishedAt          *time.Time `json:"finished_at,omitempty"`
 }
 
 // CaddySnapshot maps to table `caddy_snapshots`.
 type CaddySnapshot struct {
+	PublishState string    `json:"publish_state"`
 	ID           int64     `json:"id"`
 	HostID       int64     `json:"host_id"`
 	Version      int       `json:"version"`
@@ -486,6 +492,13 @@ type TestDNSAdhocRequest struct {
 // ============================================================================
 
 type CertificateDTO struct {
+	NeedsReview       bool       `json:"needs_review"`
+	ConfigVersion     int64      `json:"config_version"`
+	InheritRenew      bool       `json:"inherit_renew"`
+	RenewAt           *time.Time `json:"renew_at,omitempty"`
+	NextInspection    *time.Time `json:"next_inspection,omitempty"`
+	ExpectedOrderAt   *time.Time `json:"expected_order_at,omitempty"`
+	DueNext           bool       `json:"due_next"`
 	ID                int64      `json:"id"`
 	Name              string     `json:"name"`
 	Domain            string     `json:"domain"`
@@ -511,6 +524,7 @@ type CertificateDTO struct {
 	NextRetryAt       *time.Time `json:"next_retry_at,omitempty"`
 	CertDir           string     `json:"cert_dir"`
 	DeploymentTotal   int        `json:"deployment_total"`
+	DeploymentStale   int        `json:"deployment_stale"`
 	DeploymentSuccess int        `json:"deployment_success"`
 	DeploymentFailed  int        `json:"deployment_failed"`
 	CreatedAt         time.Time  `json:"created_at"`
@@ -518,6 +532,7 @@ type CertificateDTO struct {
 }
 
 type CreateCertRequest struct {
+	InheritRenew    *bool    `json:"inherit_renew,omitempty"`
 	Name            string   `json:"name"`
 	Domain          string   `json:"domain"`
 	SANs            []string `json:"sans"`
@@ -530,6 +545,8 @@ type CreateCertRequest struct {
 }
 
 type UpdateCertRequest struct {
+	InheritRenew    *bool    `json:"inherit_renew,omitempty"`
+	ConfigVersion   *int64   `json:"config_version,omitempty"`
 	Name            *string  `json:"name,omitempty"`
 	Domain          *string  `json:"domain,omitempty"`
 	SANs            []string `json:"sans,omitempty"`
@@ -562,6 +579,7 @@ type CertJobStage struct {
 }
 
 type CertJobDTO struct {
+	LogOffset     int            `json:"log_offset"`
 	ID            int64          `json:"id"`
 	CertificateID int64          `json:"certificate_id"`
 	TriggerType   string         `json:"trigger_type"`
@@ -579,6 +597,7 @@ type IssueCertResponse struct {
 }
 
 type CertJobSSEEvent struct {
+	Offset       int            `json:"offset,omitempty"`
 	Type         string         `json:"type"` // stage | log | done
 	JobID        int64          `json:"job_id"`
 	Status       string         `json:"status"`
@@ -660,6 +679,9 @@ type UpdateHostRequest struct {
 }
 
 type DeploymentDTO struct {
+	SyncState           string     `json:"sync_state"`
+	RecoveryPending     bool       `json:"recovery_pending"`
+	PathConflict        bool       `json:"path_conflict"`
 	ID                  int64      `json:"id"`
 	CertificateID       int64      `json:"certificate_id"`
 	CertDomain          string     `json:"cert_domain,omitempty"`
@@ -741,6 +763,7 @@ type CaddyfileResponse struct {
 }
 
 type SaveCaddyfileRequest struct {
+	ExpectedPath   string `json:"expected_path,omitempty"`
 	Content        string `json:"content"`
 	ExpectedSHA256 string `json:"expected_sha256"`
 	Force          bool   `json:"force"`
@@ -779,6 +802,7 @@ type CaddyValidateResponse struct {
 }
 
 type CaddySnapshotDTO struct {
+	PublishState string    `json:"publish_state"`
 	ID           int64     `json:"id"`
 	HostID       int64     `json:"host_id"`
 	Version      int       `json:"version"`
@@ -792,14 +816,18 @@ type CaddySnapshotDTO struct {
 }
 
 type CaddySaveResponse struct {
-	SHA256     string            `json:"sha256"`
-	ReloadOK   bool              `json:"reload_ok"`
-	Output     string            `json:"output"`
-	RolledBack bool              `json:"rolled_back"`
-	Snapshot   *CaddySnapshotDTO `json:"snapshot,omitempty"`
+	WriteOK          bool              `json:"write_ok"`
+	RestoreOK        bool              `json:"restore_ok"`
+	RollbackReloadOK bool              `json:"rollback_reload_ok"`
+	SHA256           string            `json:"sha256"`
+	ReloadOK         bool              `json:"reload_ok"`
+	Output           string            `json:"output"`
+	RolledBack       bool              `json:"rolled_back"`
+	Snapshot         *CaddySnapshotDTO `json:"snapshot,omitempty"`
 }
 
 type CaddyDiffResponse struct {
+	HostPath        string `json:"host_path"`
 	SnapshotID      int64  `json:"snapshot_id"`
 	Version         int    `json:"version"`
 	SnapshotSHA256  string `json:"snapshot_sha256"`
@@ -831,12 +859,12 @@ type DetectedContainer struct {
 }
 
 type DetectedCaddyConfig struct {
-	ContainerName           string `json:"container_name"`
-	HostCaddyfile           string `json:"host_caddyfile,omitempty"`
-	ContainerCaddyfile      string `json:"container_caddyfile,omitempty"`
-	HostCertDir             string `json:"host_cert_dir,omitempty"`
-	ContainerCertDir        string `json:"container_cert_dir,omitempty"`
-	MountType               string `json:"mount_type,omitempty"`
+	ContainerName      string `json:"container_name"`
+	HostCaddyfile      string `json:"host_caddyfile,omitempty"`
+	ContainerCaddyfile string `json:"container_caddyfile,omitempty"`
+	HostCertDir        string `json:"host_cert_dir,omitempty"`
+	ContainerCertDir   string `json:"container_cert_dir,omitempty"`
+	MountType          string `json:"mount_type,omitempty"`
 }
 
 type HostProbeRequest struct {
@@ -912,6 +940,7 @@ type UpdateWebhookRequest struct {
 
 // WebhookEvent is passed internally by producers to Notifier.Emit.
 type WebhookEvent struct {
+	EventID     string            `json:"event_id,omitempty"`
 	Event       string            `json:"event"`
 	Level       string            `json:"level"`
 	Title       string            `json:"title"`
@@ -925,6 +954,7 @@ type WebhookEvent struct {
 
 // WebhookPayload is the unified JSON envelope sent to external Webhook endpoints.
 type WebhookPayload struct {
+	EventID     string            `json:"event_id,omitempty"`
 	Event       string            `json:"event"`
 	Timestamp   time.Time         `json:"timestamp"`
 	Level       string            `json:"level"`
@@ -988,6 +1018,7 @@ type ChecklistItem struct {
 }
 
 type DashboardResponse struct {
+	Attention       any                     `json:"attention"`
 	CertStats       CertHealthStats         `json:"cert_stats"`
 	HostStats       HostOverviewStats       `json:"host_stats"`
 	DeploymentStats DeploymentOverviewStats `json:"deployment_stats"`
@@ -996,6 +1027,7 @@ type DashboardResponse struct {
 }
 
 type SettingsDTO struct {
+	SnapshotKeep     int    `json:"snapshot_keep"`
 	InspectTime      string `json:"inspect_time"`
 	RenewBeforeDays  int    `json:"renew_before_days"`
 	ExpiringWarnDays int    `json:"expiring_warn_days"`
@@ -1005,6 +1037,7 @@ type SettingsDTO struct {
 }
 
 type UpdateSettingsRequest struct {
+	SnapshotKeep     *int    `json:"snapshot_keep,omitempty"`
 	InspectTime      *string `json:"inspect_time,omitempty"`
 	RenewBeforeDays  *int    `json:"renew_before_days,omitempty"`
 	ExpiringWarnDays *int    `json:"expiring_warn_days,omitempty"`
@@ -1013,6 +1046,8 @@ type UpdateSettingsRequest struct {
 }
 
 type PruneResult struct {
+	DeliveriesDeleted  int64 `json:"deliveries_deleted"`
+	SnapshotsDeleted   int64 `json:"snapshots_deleted"`
 	CertJobsDeleted    int64 `json:"cert_jobs_deleted"`
 	DeployLogsDeleted  int64 `json:"deploy_logs_deleted"`
 	AuditEventsDeleted int64 `json:"audit_events_deleted"`

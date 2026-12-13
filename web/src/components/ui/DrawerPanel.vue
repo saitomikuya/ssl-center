@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { useDialog } from './useDialog'
 import { X } from 'lucide-vue-next'
 
 const props = withDefaults(
@@ -18,18 +18,12 @@ const emit = defineEmits<{
   close: []
 }>()
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.open) {
-    emit('close')
-  }
-}
-
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onUnmounted(() => window.removeEventListener('keydown', onKeydown))
+const { dialog, trap, cancel } = useDialog(() => props.open, () => emit('close'))
 </script>
 
 <template>
   <Teleport to="body">
+    <dialog ref="dialog" class="ssl-dialog" :aria-label="title" aria-modal="true" @cancel="cancel" @keydown="trap">
     <div
       v-if="open"
       class="fixed inset-0 z-40 flex justify-end bg-slate-900/40 backdrop-blur-[1px]"
@@ -45,6 +39,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             <p v-if="subtitle" class="mt-0.5 truncate text-xs text-slate-500">{{ subtitle }}</p>
           </div>
           <button
+            :aria-label="'关闭' + title"
             type="button"
             class="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
             @click="emit('close')"
@@ -62,5 +57,6 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
         </div>
       </div>
     </div>
+      </dialog>
   </Teleport>
 </template>
