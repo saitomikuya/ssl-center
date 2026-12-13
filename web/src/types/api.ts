@@ -355,6 +355,7 @@ export interface HostDTO {
   caddy_container_cert_dir: string
   last_check_at?: string | null
   last_check_ok?: boolean | null
+  can_refresh_status?: boolean
   last_check_msg: string
   caddy_status: string
   deployment_count: number
@@ -418,6 +419,7 @@ export interface DetectedCaddyConfig {
 }
 
 export interface HostTestResult {
+  host?: HostDTO
   ssh_ok: boolean
   docker_ok: boolean
   caddy_running: boolean

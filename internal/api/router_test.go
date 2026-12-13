@@ -259,6 +259,17 @@ func TestFullAssembledRouterEndToEnd(t *testing.T) {
 		t.Fatalf("expected built-in Local host, got %+v", hosts)
 	}
 	localHostID := hosts[0].ID
+	refreshPath := fmt.Sprintf("/api/v1/hosts/%d/refresh-status", localHostID)
+	if rr := doAuth(http.MethodPost, refreshPath, "{}", false); rr.Code != http.StatusForbidden {
+		t.Fatalf("status refresh without CSRF = %d", rr.Code)
+	}
+	for method, url := range map[string]string{http.MethodGet: "/api/v1/hosts", http.MethodPost: refreshPath} {
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, httptest.NewRequest(method, url, nil))
+		if rr.Code != http.StatusUnauthorized || strings.Contains(rr.Body.String(), "host_key_fingerprint") {
+			t.Fatalf("unauthenticated %s %s = %d", method, url, rr.Code)
+		}
+	}
 
 	rec = doAuth(http.MethodDelete, fmt.Sprintf("/api/v1/hosts/%d", localHostID), "", true)
 	if rec.Code != http.StatusForbidden {

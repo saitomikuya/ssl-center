@@ -235,6 +235,9 @@ func seedTestCAAndDNS(t *testing.T, env *testEnv, dnsSecret string) (*model.CAAc
 }
 
 func TestObservableIssuer_6Stages_SSE_Permissions_SingleFlight_And_Redaction(t *testing.T) {
+	// This order uses direct TXT records. GetChallengeInfo would otherwise
+	// query the system CNAME resolver even inside the mock LookupTXT.
+	t.Setenv("LEGO_DISABLE_CNAME_SUPPORT", "true")
 	env := newTestEnv(t)
 	ctx := context.Background()
 	const secretToken = "super-secret-cf-token-abc"
@@ -267,11 +270,6 @@ func TestObservableIssuer_6Stages_SSE_Permissions_SingleFlight_And_Redaction(t *
 	notifier := &mockNotifier{}
 	fixedNow := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
 	clk := newFakeClock(fixedNow)
-
-	propAddr := startMockUDPDNSServer(t, func(qname string) []string {
-		return nil
-	})
-	_ = propAddr
 
 	var presentCalled, preCheckCalled, cleanUpCalled bool
 	orderFn := func(
@@ -338,7 +336,7 @@ func TestObservableIssuer_6Stages_SSE_Permissions_SingleFlight_And_Redaction(t *
 		t.Fatalf("IssueSync: %v", err)
 	}
 	if !presentCalled || !preCheckCalled || !cleanUpCalled {
-		t.Fatalf("expected Present/PreCheck/CleanUp calls, got %v/%v/%v", presentCalled, preCheckCalled, cleanUpCalled)
+		t.Fatalf("expected Present/PreCheck/CleanUp calls, got %v/%v/%v, job error: %s", presentCalled, preCheckCalled, cleanUpCalled, job.ErrorMessage)
 	}
 	if job.Status != model.JobStatusSuccess {
 		t.Fatalf("expected job success, got status=%s err=%s", job.Status, job.ErrorMessage)

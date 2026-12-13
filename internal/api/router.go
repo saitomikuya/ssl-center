@@ -196,6 +196,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 				hr.Put("/{id}", hostHandler.UpdateHost)
 				hr.Delete("/{id}", hostHandler.DeleteHost)
 				hr.Post("/{id}/test", hostHandler.TestHost)
+				hr.Post("/{id}/refresh-status", hostHandler.RefreshStatus)
 				hr.Post("/{id}/discover-caddy", hostHandler.DiscoverCaddy)
 				hr.Post("/{id}/reset-host-key", hostHandler.ResetHostKey)
 				hr.Get("/{id}/deployments", hostHandler.ListHostDeployments)
@@ -342,12 +343,18 @@ func newSPAHandler(webFS fs.FS) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		indexBytes, err := fs.ReadFile(webFS, "index.html")
+		index := "index.html"
+		if clean == "hosts" {
+			if _, err := fs.Stat(webFS, "index-hosts.html"); err == nil {
+				index = "index-hosts.html"
+			}
+		}
+		indexBytes, err := fs.ReadFile(webFS, index)
 		if err != nil {
 			http.Error(w, "Frontend assets not available", http.StatusInternalServerError)
 			return
 		}
-		info, err := fs.Stat(webFS, "index.html")
+		info, err := fs.Stat(webFS, index)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		if err == nil {

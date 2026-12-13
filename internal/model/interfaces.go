@@ -13,6 +13,14 @@ type ExecResult struct {
 	Stderr   string `json:"stderr"`
 }
 
+// HostStatus is a lightweight observation. No discovery or configuration
+// data is needed to update the last known check.
+type HostStatus struct {
+	OK          bool
+	CaddyStatus string
+	Message     string
+}
+
 // HostTestResult describes the result of testing SSH/Local connectivity and Docker/Caddy status.
 type HostTestResult struct {
 	SSHOK               bool                 `json:"ssh_ok"`

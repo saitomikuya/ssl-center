@@ -552,6 +552,10 @@ func TestCertificateLifecycleAndRestore(t *testing.T) {
 		t.Fatalf("expected PASSWORD_CHANGE_REQUIRED, got %+v", env.Error)
 	}
 
+	if rec := doAuth(http.MethodGet, "/api/v1/hosts", "", false); rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "host_key_fingerprint") {
+		t.Fatal("host prefetch must respect a required password change")
+	}
+
 	// Change password requires CSRF, then succeeds
 	rec = doAuth(http.MethodPost, "/api/v1/auth/change-password", fmt.Sprintf(`{"current_password":%q,"new_password":"NewStrongPassword1!"}`, genPass), false)
 	if rec.Code != http.StatusForbidden {
@@ -620,6 +624,7 @@ func TestCertificateLifecycleAndRestore(t *testing.T) {
 	put("/hosts/2", `{"name":"example2"}`)
 	post("/hosts/probe", `{"host_id":2}`)
 	post("/hosts/2/test", "{}")
+	post("/hosts/2/refresh-status", "{}")
 	post("/hosts/2/discover-caddy", "{}")
 	post("/hosts/2/reset-host-key", "{}")
 	post("/certificates", `{"name":"Example","domain":"example.test","sans":["www.example.test"],"ca_account_id":1,"dns_credential_id":1,"auto_renew":false}`)

@@ -107,6 +107,52 @@ func (t *Transport) diagnoseCaddy(
 		return model.CaddyStatusUnknown, false
 	}
 
+	// A successful container inspect already proves the daemon is available.
+	// Fetch only the state and mounts. The full inspect also includes env.
+	inspectCmd := inspectCaddyCommand(container)
+	inspectRes, inspectErr := runner(inspectCmd)
+	if inspectErr == nil && inspectRes != nil && inspectRes.ExitCode == 0 {
+		res.DockerOK = true
+		obj, parseOK := parseDockerInspectResult(inspectRes.Stdout)
+		if !parseOK {
+			res.CaddyIssueCode = "container_not_found"
+			res.Message = fmt.Sprintf("%s; Docker OK; Caddy container %q inspect failed: unexpected inspect output", prefix, container)
+			return model.CaddyStatusUnknown, false
+		}
+
+		if len(obj.Mounts) > 0 {
+			res.DetectedCaddyConfig = inferCaddyConfigFromMounts(container, obj.Mounts, host)
+		}
+
+		hostCaddyfile := strings.TrimSpace(host.CaddyHostCaddyfile)
+		if hostCaddyfile != "" && existsFn != nil {
+			res.CaddyfileExists = existsFn(hostCaddyfile)
+		}
+
+		restarting := obj.State.Restarting || strings.EqualFold(obj.State.Status, "restarting")
+		if obj.State.Running && !restarting && !strings.EqualFold(obj.State.Status, "paused") {
+			res.CaddyRunning = true
+			verCmd := fmt.Sprintf("docker exec %s caddy version", model.ShellQuote(container))
+			if verRes, verErr := runner(verCmd); verErr == nil && verRes != nil && verRes.ExitCode == 0 {
+				res.CaddyVersion = strings.TrimSpace(verRes.Stdout)
+			}
+			res.Message = fmt.Sprintf("%s; Docker OK; Caddy container running", prefix)
+			return model.CaddyStatusRunning, true
+		}
+
+		if restarting {
+			res.CaddyIssueCode = "container_restarting"
+			res.Message = fmt.Sprintf("%s; Docker OK; Caddy container %q is restarting", prefix, container)
+			return model.CaddyStatusStopped, false
+		}
+
+		res.CaddyIssueCode = "container_stopped"
+		res.Message = fmt.Sprintf("%s; Docker OK; Caddy container %q is stopped", prefix, container)
+		return model.CaddyStatusStopped, false
+	}
+
+	// An inspect failure alone cannot distinguish an unavailable daemon
+	// from a missing container. Run fuller diagnostics only on that path.
 	infoRes, infoErr := runner("docker info --format '{{.ServerVersion}}'")
 	if !isDockerDaemonAvailable(infoRes, infoErr) {
 		detail := ""
@@ -129,47 +175,6 @@ func (t *Transport) diagnoseCaddy(
 	}
 
 	res.DockerOK = true
-	inspectCmd := fmt.Sprintf("docker inspect --format '{{json .}}' %s", model.ShellQuote(container))
-	inspectRes, inspectErr := runner(inspectCmd)
-	if inspectErr == nil && inspectRes != nil && inspectRes.ExitCode == 0 {
-		obj, parseOK := parseDockerInspectResult(inspectRes.Stdout)
-		if !parseOK {
-			res.CaddyIssueCode = "container_not_found"
-			res.Message = fmt.Sprintf("%s; Docker OK; Caddy container %q inspect failed: unexpected inspect output", prefix, container)
-			return model.CaddyStatusUnknown, false
-		}
-
-		if len(obj.Mounts) > 0 {
-			res.DetectedCaddyConfig = inferCaddyConfigFromMounts(container, obj.Mounts, host)
-		}
-
-		hostCaddyfile := strings.TrimSpace(host.CaddyHostCaddyfile)
-		if hostCaddyfile != "" && existsFn != nil {
-			res.CaddyfileExists = existsFn(hostCaddyfile)
-		}
-
-		restarting := obj.State.Restarting || strings.EqualFold(obj.State.Status, "restarting")
-		if obj.State.Running && !restarting {
-			res.CaddyRunning = true
-			verCmd := fmt.Sprintf("docker exec %s caddy version", model.ShellQuote(container))
-			if verRes, verErr := runner(verCmd); verErr == nil && verRes != nil && verRes.ExitCode == 0 {
-				res.CaddyVersion = strings.TrimSpace(verRes.Stdout)
-			}
-			res.Message = fmt.Sprintf("%s; Docker OK; Caddy container running", prefix)
-			return model.CaddyStatusRunning, true
-		}
-
-		if restarting {
-			res.CaddyIssueCode = "container_restarting"
-			res.Message = fmt.Sprintf("%s; Docker OK; Caddy container %q is restarting", prefix, container)
-			return model.CaddyStatusStopped, false
-		}
-
-		res.CaddyIssueCode = "container_stopped"
-		res.Message = fmt.Sprintf("%s; Docker OK; Caddy container %q is stopped", prefix, container)
-		return model.CaddyStatusStopped, false
-	}
-
 	detail := ""
 	if inspectErr != nil {
 		detail = inspectErr.Error()
@@ -184,7 +189,7 @@ func (t *Transport) diagnoseCaddy(
 	if len(containers) > 0 {
 		res.DetectedContainers = containers
 		if candidate := pickBestCaddyCandidate(containers); candidate != nil {
-			candInspectCmd := fmt.Sprintf("docker inspect --format '{{json .}}' %s", model.ShellQuote(candidate.Name))
+			candInspectCmd := inspectCaddyCommand(candidate.Name)
 			if candRes, candErr := runner(candInspectCmd); candErr == nil && candRes != nil && candRes.ExitCode == 0 {
 				if obj, ok := parseDockerInspectResult(candRes.Stdout); ok {
 					res.DetectedCaddyConfig = inferCaddyConfigFromMounts(candidate.Name, obj.Mounts, host)
@@ -193,6 +198,10 @@ func (t *Transport) diagnoseCaddy(
 		}
 	}
 	return model.CaddyStatusUnknown, false
+}
+
+func inspectCaddyCommand(container string) string {
+	return fmt.Sprintf(`docker inspect --type container --format '{"State":{{json .State}},"Mounts":{{json .Mounts}}}' %s`, model.ShellQuote(container))
 }
 
 func parseDockerInspectResult(raw string) (*dockerInspectPayload, bool) {

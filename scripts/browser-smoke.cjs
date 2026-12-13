@@ -7,7 +7,103 @@ const api = origin + '/api/v1'
 const browserName = process.env.TEST_BROWSER || 'chromium'
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+// Controlled slow checks against synthetic metadata. No SSH or Docker requests
+// reach the disposable service, even if the UI sends an unexpected host ID.
+async function checkHostStatus(page, button, reply) {
+  const list = api + '/hosts'
+  const status = list + '/*/refresh-status'
+  const test = list + '/*/test'
+  const stale = new Date(Date.now() - 26 * 3600000).toISOString()
+  const current = new Date().toISOString()
+  const real = (await (await page.request.get(list)).json()).data
+  const rows = Array.from({ length: 7 }, (_, index) => ({
+    ...real[index ? 1 : 0], id:index+1, name:index ? 'Server '+(index+1) : 'Local',
+    caddy_enabled:true, caddy_status:'running', last_check_ok:true, last_check_msg:'previous',
+    last_check_at:stale, updated_at:stale, can_refresh_status:true, deployment_count:1,
+  }))
+  Object.assign(rows[2], { caddy_enabled:false, caddy_status:'unknown', last_check_at:current })
+  Object.assign(rows[3], { can_refresh_status:false, last_check_at:null, last_check_ok:null })
+  Object.assign(rows[4], { can_refresh_status:false })
+  let lists = 0
+  const calls = []
+  let finishAuto, finishManual
+  const slow = new Promise(resolve => { finishAuto = resolve })
+  const manual = new Promise(resolve => { finishManual = resolve })
+  function update(id, changes) {
+    const at = new Date().toISOString()
+    return Object.assign(rows[id-1], { updated_at:at, last_check_at:at, last_check_msg:'recent-'+id }, changes)
+  }
+  const card = id => button(id === 1 ? /Local Host/ : new RegExp('Server ' + id))
+  const text = (id, value) => card(id).getByText(value, {exact:true}).waitFor()
+  await page.route(list, route => { lists++; return reply(route, rows) })
+  await page.route(status, async route => {
+    const req = route.request()
+    const id = Number(new URL(req.url()).pathname.split('/').at(-2))
+    calls.push(id)
+    assert.equal(req.method(), 'POST')
+    assert.ok(req.headers()['x-csrf-token'])
+    await slow
+    if (id === 6) return route.abort()
+    return reply(route, update(id, id === 2 ? { caddy_status:'stopped' } : {}))
+  })
+  await page.route(test, async route => {
+    await manual
+    return reply(route, { ssh_ok:true, docker_ok:true, caddy_running:true,
+      message:'manual-result-only', host:update(4, { last_check_ok:true }) })
+  })
+  try {
+    await page.goto(origin + '/hosts')
+    await text(1, '检测中')
+    await text(1, 'Caddy 已启用')
+    await text(3, '未启用 Caddy')
+    await text(4, '未检测')
+    await text(4, 'Caddy 已启用')
+    await text(5, '上次正常')
+    await card(2).click()
+    await page.getByRole('heading', {name:'Server 2'}).waitFor()
+    await text(6, '检测中')
+    assert.deepEqual(calls.slice().sort(), [1,2,6], 'max three concurrent checks')
+    finishAuto()
+    await text(1, '在线')
+    await text(1, 'Caddy 运行中')
+    await text(2, 'Caddy 已停止')
+    await text(6, '复检未完成')
+    await text(7, '在线')
+    assert.deepEqual(calls.slice().sort(), [1,2,6,7])
+    await card(4).click()
+    const started = page.waitForRequest(test)
+    await button('测试连接').click()
+    await started
+    await card(2).click()
+    await button('测试连接').waitFor()
+    assert.equal(await button('测试连接').isEnabled(), true)
+    finishManual()
+    await text(4,'在线')
+    await page.getByRole('heading', {name:'Server 2'}).waitFor()
+    assert.equal(await page.getByText('manual-result-only').count(), 0)
+    assert.equal(lists, 1, 'manual check must not re-fetch the list')
+    for (const width of [320,390,768,1024,1440]) {
+      await page.setViewportSize({width,height:960})
+      if (width < 1024 && await button(/返回主机列表/).isVisible()) await button(/返回主机列表/).click()
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'host overflow '+width)
+    }
+    console.log(browserName, 'host checks: lazy status, bounded parallelism, failure, config, switching, widths passed')
+  } finally {
+    finishAuto()
+    finishManual()
+    await page.unroute(status)
+    await page.unroute(test)
+    await page.unroute(list)
+  }
+}
+
 async function run(browser) {
+  const guest = await browser.newPage()
+  await guest.goto(origin + '/hosts')
+  await guest.locator('#login-password').waitFor({ timeout: 9000 })
+  assert.equal(await guest.getByRole('button', { name:/Local Host/ }).count(), 0)
+  assert.equal(new URL(guest.url()).searchParams.get('redirect'), '/hosts')
+  await guest.close()
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, locale: 'zh-CN' })
   const errors = []
   const calls = []
@@ -127,6 +223,8 @@ async function run(browser) {
   await page.keyboard.press('Escape')
   await page.waitForFunction(() => !document.querySelector('dialog[open]'))
   console.log(browserName, 'duplicate SSE event, missing UTF-8 lines, terminal sync and job cursor passed')
+
+  await checkHostStatus(page, button, reply)
 
   let writes = 0
   let release

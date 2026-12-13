@@ -149,34 +149,55 @@ func (d *DB) UpdateHost(ctx context.Context, h *model.Host) error {
 		return err
 	}
 
+	current, err := scanHost(sqlDB.QueryRowContext(ctx, `SELECT `+hostSelectCols+` FROM hosts WHERE id=?`, h.ID))
+	if err != nil {
+		return err
+	}
+	if h.HostKeyFingerprint != current.HostKeyFingerprint {
+		// Key changes have a separate operation and must not be undone by an edit.
+		return ErrConflict
+	}
+	reset := ""
+	if !current.SameCheckTarget(h) {
+		reset = clearHostStatusSQL
+		h.LastCheckAt, h.LastCheckOK, h.LastCheckMsg, h.CaddyStatus = nil, nil, "", model.CaddyStatusUnknown
+	}
 	now := time.Now().UTC()
 	res, err := sqlDB.ExecContext(ctx, `
-		UPDATE hosts SET
+		UPDATE hosts SET `+reset+`
 			name = ?, host = ?, port = ?, username = ?, auth_type = ?,
 			ssh_private_key_enc = ?, ssh_passphrase_enc = ?, ssh_password_enc = ?,
 			host_key_policy = ?, host_key_fingerprint = ?,
 			caddy_enabled = ?, caddy_container = ?, caddy_host_caddyfile = ?, caddy_container_caddyfile = ?,
 			caddy_host_cert_dir = ?, caddy_container_cert_dir = ?,
 			updated_at = ?
-		WHERE id = ?
+		WHERE id = ? AND host_key_fingerprint = ?
 	`, h.Name, h.Host, h.Port, h.Username, h.AuthType,
 		h.SSHPrivateKeyEnc, h.SSHPassphraseEnc, h.SSHPasswordEnc,
 		h.HostKeyPolicy, h.HostKeyFingerprint,
 		boolToInt(h.CaddyEnabled), h.CaddyContainer, h.CaddyHostCaddyfile, h.CaddyContainerCaddyfile,
 		h.CaddyHostCertDir, h.CaddyContainerCertDir,
-		formatDBTime(now), h.ID)
+		formatDBTime(now), h.ID, h.HostKeyFingerprint)
 	if err != nil {
 		return mapSQLiteErr(err)
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return ErrNotFound
+		return ErrConflict
 	}
 	h.UpdatedAt = now
 	return nil
 }
 
 func (d *DB) UpdateHostCheckResult(ctx context.Context, id int64, ok bool, msg, caddyStatus string, checkedAt time.Time) error {
+	return d.updateHostCheck(ctx, id, model.HostStatus{OK: ok, Message: msg, CaddyStatus: caddyStatus}, checkedAt, nil)
+}
+
+func (d *DB) SaveHostStatus(ctx context.Context, host *model.Host, status model.HostStatus) error {
+	return d.updateHostCheck(ctx, host.ID, status, time.Now(), &host.UpdatedAt)
+}
+
+func (d *DB) updateHostCheck(ctx context.Context, id int64, status model.HostStatus, checkedAt time.Time, expected *time.Time) error {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
@@ -184,24 +205,31 @@ func (d *DB) UpdateHostCheckResult(ctx context.Context, id int64, ok bool, msg, 
 	if err != nil {
 		return err
 	}
-	if caddyStatus == "" {
-		caddyStatus = model.CaddyStatusUnknown
+	if status.CaddyStatus == "" {
+		status.CaddyStatus = model.CaddyStatusUnknown
 	}
 	nowStr := formatDBTime(checkedAt)
-	res, err := sqlDB.ExecContext(ctx, `
-		UPDATE hosts
-		SET last_check_at = ?, last_check_ok = ?, last_check_msg = ?, caddy_status = ?, updated_at = ?
-		WHERE id = ?
-	`, nowStr, boolToInt(ok), msg, caddyStatus, nowStr, id)
+	query := `UPDATE hosts SET last_check_at=?, last_check_ok=?, last_check_msg=?, caddy_status=?, updated_at=? WHERE id=?`
+	args := []any{nowStr, boolToInt(status.OK), status.Message, status.CaddyStatus, nowStr, id}
+	if expected != nil {
+		query += " AND updated_at IN (?,?)"
+		args = append(args, formatDBTime(*expected), expected.UTC().Format("2006-01-02 15:04:05.999999999"))
+	}
+	res, err := sqlDB.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
+		if expected != nil {
+			return ErrConflict
+		}
 		return ErrNotFound
 	}
 	return nil
 }
+
+const clearHostStatusSQL = `last_check_at=NULL, last_check_ok=NULL, last_check_msg='', caddy_status='unknown', `
 
 func (d *DB) UpdateHostKeyFingerprint(ctx context.Context, id int64, fp string) error {
 	d.mu.RLock()
@@ -213,7 +241,7 @@ func (d *DB) UpdateHostKeyFingerprint(ctx context.Context, id int64, fp string) 
 	}
 	nowStr := formatDBTime(time.Now().UTC())
 	res, err := sqlDB.ExecContext(ctx, `
-		UPDATE hosts SET host_key_fingerprint = ?, updated_at = ? WHERE id = ?
+		UPDATE hosts SET `+clearHostStatusSQL+` host_key_fingerprint = ?, updated_at = ? WHERE id = ?
 	`, fp, nowStr, id)
 	if err != nil {
 		return err

@@ -19,19 +19,21 @@ type caddyDiscoverer interface {
 
 // HostHandler serves /api/v1/hosts endpoints.
 type HostHandler struct {
-	db        *db.DB
-	cipher    *crypto.Cipher
-	redactor  *crypto.SecretRedactor
-	transport model.RemoteTransport
+	db          *db.DB
+	cipher      *crypto.Cipher
+	redactor    *crypto.SecretRedactor
+	transport   model.RemoteTransport
+	statusSlots chan struct{}
 }
 
 // NewHostHandler constructs a HostHandler.
 func NewHostHandler(database *db.DB, cipher *crypto.Cipher, redactor *crypto.SecretRedactor, transport model.RemoteTransport) *HostHandler {
 	return &HostHandler{
-		db:        database,
-		cipher:    cipher,
-		redactor:  redactor,
-		transport: transport,
+		db:          database,
+		cipher:      cipher,
+		redactor:    redactor,
+		transport:   transport,
+		statusSlots: make(chan struct{}, 3),
 	}
 }
 
@@ -428,6 +430,12 @@ func (h *HostHandler) TestHost(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
 		return
 	}
+	release, err := h.db.Operations.Acquire(r.Context(), "host-check", id, true)
+	if err != nil {
+		MapDBError(w, err)
+		return
+	}
+	defer release()
 	host, err := h.db.GetHost(r.Context(), id)
 	if err != nil {
 		MapDBError(w, err)
@@ -439,11 +447,30 @@ func (h *HostHandler) TestHost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := h.transport.TestConnection(r.Context(), host)
-	if res == nil && err != nil {
-		Fail(w, http.StatusInternalServerError, CodeInternalError, err.Error(), nil)
+	if err != nil {
+		MapDBError(w, err)
 		return
 	}
-	OK(w, res)
+	// Send the stored observation with the diagnostics. Switching hosts while
+	// a slow test runs must not require reloading the entire list.
+	current, err := h.db.GetHost(r.Context(), id)
+	if err != nil {
+		MapDBError(w, err)
+		return
+	}
+	if !host.SameCheckTarget(current) {
+		Fail(w, http.StatusConflict, CodeConflict, "检测期间主机配置已变化，请刷新后重试", nil)
+		return
+	}
+	count, err := h.db.CountDeploymentsByHost(r.Context(), id)
+	if err != nil {
+		MapDBError(w, err)
+		return
+	}
+	OK(w, struct {
+		*model.HostTestResult
+		Host model.HostDTO `json:"host"`
+	}{res, hostToDTO(current, count)})
 }
 
 // ProbeHost handles POST /api/v1/hosts/probe to test SSH/Docker/Caddy connectivity without saving.
@@ -629,8 +656,7 @@ func (h *HostHandler) ResetHostKey(w http.ResponseWriter, r *http.Request) {
 	}
 	host.HostKeyFingerprint = ""
 	h.auditHost(r, "host.host_key_reset", host, "SSH host key fingerprint reset")
-	cnt, _ := h.db.CountDeploymentsByHost(r.Context(), id)
-	OK(w, hostToDTO(host, cnt))
+	h.GetHost(w, r)
 }
 
 // ListHostDeployments handles GET /api/v1/hosts/{id}/deployments.
@@ -754,6 +780,7 @@ func hostToDTO(host *model.Host, deploymentCount int) model.HostDTO {
 		LastCheckOK:             host.LastCheckOK,
 		LastCheckMsg:            host.LastCheckMsg,
 		CaddyStatus:             host.CaddyStatus,
+		CanRefreshStatus:        host.CanRefreshStatus(),
 		DeploymentCount:         deploymentCount,
 		CreatedAt:               host.CreatedAt,
 		UpdatedAt:               host.UpdatedAt,

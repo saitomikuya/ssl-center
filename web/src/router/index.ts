@@ -2,6 +2,7 @@ import { ApiError } from '@/api/client'
 import { showToast } from '@/stores/toast'
 import { createRouter, createWebHistory } from 'vue-router'
 import { getMe } from '@/api/auth'
+import { listHosts } from '@/api/hosts'
 import { applyAuthMe, authState, clearAuthState } from '@/stores/auth'
 
 const LoginView = () => import('@/views/LoginView.vue')
@@ -48,8 +49,16 @@ async function ensureAuthChecked() {
   }
 }
 
-router.beforeEach(async (to) => {
+router.beforeEach(async (to, from) => {
   if (to.name === 'connection') return true
+  if (to.name === 'hosts' && from.name !== 'hosts' &&
+      (!authState.checked || (authState.authenticated && !authState.mustChangePassword))) {
+    // Overlap the two protected GETs on a direct visit. Only this navigation
+    // can consume the result, after the session guard allows the page.
+    const initial = listHosts(!authState.checked)
+    to.meta.initialHosts = initial
+    void initial.catch(() => {}) // HostsView handles failures if navigation succeeds.
+  }
   await ensureAuthChecked()
   if (authState.connectionError) return { path: '/connection', query: { redirect: to.fullPath } }
 

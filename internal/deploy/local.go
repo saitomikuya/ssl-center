@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"ssl-center/internal/model"
 )
@@ -36,8 +35,7 @@ func (t *Transport) testLocalConnection(ctx context.Context, host *model.Host) (
 	}
 
 	res.Message = t.redact(res.Message)
-	t.persistCheckResult(ctx, host, checkOK, res.Message, caddyStatus)
-	return res, nil
+	return res, t.persistCheckResult(ctx, host, checkOK, res.Message, caddyStatus)
 }
 
 func (t *Transport) readLocalFile(ctx context.Context, filePath string) ([]byte, error) {
@@ -177,11 +175,20 @@ func (t *Transport) execLocal(ctx context.Context, command string, stdin []byte)
 	return res, nil
 }
 
-func (t *Transport) persistCheckResult(ctx context.Context, host *model.Host, ok bool, msg, caddyStatus string) {
+func (t *Transport) persistCheckResult(ctx context.Context, host *model.Host, ok bool, msg, caddyStatus string) error {
 	if t.db == nil || host == nil || host.ID <= 0 {
-		return
+		return nil
 	}
-	_ = t.db.UpdateHostCheckResult(ctx, host.ID, ok, msg, caddyStatus, time.Now().UTC())
+	// A manual test can pin a key on first use, which changes updated_at.
+	// Compare the effective target before committing the observation.
+	current, err := t.db.GetHost(ctx, host.ID)
+	if err != nil {
+		return err
+	}
+	if !host.SameCheckTarget(current) {
+		return nil
+	}
+	return t.db.SaveHostStatus(ctx, current, model.HostStatus{OK: ok, Message: msg, CaddyStatus: caddyStatus})
 }
 
 func isDockerDaemonAvailable(res *model.ExecResult, err error) bool {

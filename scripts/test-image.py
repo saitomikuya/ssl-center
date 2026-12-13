@@ -100,6 +100,12 @@ class Instance:
         self.api("/health")
         with self.client.open(self.origin + "/certificates", timeout=5) as home:
             bundle = re.search(r'src="(/assets/[^"]+\.js)"', home.read().decode()).group(1)
+        with self.client.open(self.origin + "/hosts", timeout=5) as home:
+            host_page = home.read().decode()
+            preload = re.findall(r'rel="modulepreload"[^>]+href="(/assets/[^"]+\.js)"', host_page)
+            assert any("/HostsView-" in item for item in preload)
+            assert len(preload) == len(set(preload))
+            assert "CaddyEditor-" not in host_page and bundle in host_page
         url = self.origin + bundle
         with self.client.open(Request(url, headers={"Accept-Encoding": "gzip"}), timeout=5) as z:
             assert z.headers["Content-Encoding"] == "gzip"

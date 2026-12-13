@@ -176,8 +176,7 @@ func (t *Transport) testSSHConnection(ctx context.Context, host *model.Host) (*m
 			res.HostKeyStatus = "changed"
 		}
 		res.Message = t.redact(err.Error())
-		t.persistCheckResult(ctx, host, false, res.Message, caddyStatus)
-		return res, nil
+		return res, t.persistCheckResult(ctx, host, false, res.Message, caddyStatus)
 	}
 	defer client.Close()
 
@@ -202,8 +201,7 @@ func (t *Transport) testSSHConnection(ctx context.Context, host *model.Host) (*m
 
 	if !host.CaddyEnabled {
 		res.Message = "SSH connection succeeded"
-		t.persistCheckResult(ctx, host, true, res.Message, caddyStatus)
-		return res, nil
+		return res, t.persistCheckResult(ctx, host, true, res.Message, caddyStatus)
 	}
 
 	runner := func(cmd string) (*model.ExecResult, error) {
@@ -221,8 +219,7 @@ func (t *Transport) testSSHConnection(ctx context.Context, host *model.Host) (*m
 
 	caddyStatus, _ = t.diagnoseCaddy(host, res, false, runner, existsFn)
 	res.Message = t.redact(res.Message)
-	t.persistCheckResult(ctx, host, true, res.Message, caddyStatus)
-	return res, nil
+	return res, t.persistCheckResult(ctx, host, true, res.Message, caddyStatus)
 }
 
 func (t *Transport) readSSHFile(ctx context.Context, host *model.Host, filePath string) ([]byte, error) {

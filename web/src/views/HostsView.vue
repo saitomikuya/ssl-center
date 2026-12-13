@@ -58,6 +58,8 @@ import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import LineDiffViewer from '@/components/ui/LineDiffViewer.vue'
 import ModalDialog from '@/components/ui/ModalDialog.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
+import HostStatus from '@/components/HostStatus.vue'
+import { useHostChecks } from '@/composables/useHostChecks'
 import DeploymentLogs from '@/components/DeploymentLogs.vue'
 import DeploymentState from '@/components/DeploymentState.vue'
 import { useCaddyDraft, workspaceKey, publicationFailure } from '@/composables/useCaddyDraft'
@@ -93,9 +95,8 @@ const saveShortcutLabel = isMac ? '⌘S' : 'Ctrl+S'
 // Hosts List & Selection
 // ============================================================================
 const hosts = ref<HostDTO[]>([])
-function recentCheck(h: HostDTO) {
-  return !!h.last_check_at && Date.now() - Date.parse(h.last_check_at) <= 86400000
-}
+const { checking, testing, errors: checkErrors, recent, applyCheck, recheck } = useHostChecks(hosts)
+const listError = ref('')
 const hostsLoading = ref(false)
 const selectedHostId = ref<number | null>(null)
 const initialTab = route.query.tab === 'deployments' || route.query.tab === 'caddy' ? route.query.tab : 'info'
@@ -129,10 +130,16 @@ function backToList() {
 async function loadHosts(preserveSelection = true) {
   const request = ++listRequest
   hostsLoading.value = true
+  listError.value = ''
+  const pending = initialSelection ? route.meta.initialHosts as Promise<HostDTO[]> | undefined : undefined
+  delete route.meta.initialHosts
+  const versions = new Map(hosts.value.map(h => [h.id, h.updated_at]))
   try {
-    const list = await listHosts()
+    const list = await (pending ?? listHosts())
     if (request !== listRequest) return
-    hosts.value = list
+    // A check may finish while a slower list response is in flight.
+    const changed = new Map(hosts.value.filter(h => versions.get(h.id) !== h.updated_at).map(h => [h.id, h]))
+    hosts.value = list.map(h => versions.get(h.id) === h.updated_at ? changed.get(h.id) ?? h : h)
     const queryHostId = initialSelection ? Number(route.query.hostId) : 0
     initialSelection = false
     if (queryHostId && list.some((h) => h.id === queryHostId)) {
@@ -144,8 +151,10 @@ async function loadHosts(preserveSelection = true) {
     } else {
       selectedHostId.value = null
     }
+    recheck(selectedHostId.value, true)
   } catch (err) {
-    showToast('error', err instanceof Error ? err.message : '加载主机列表失败')
+    if (request !== listRequest) return
+    listError.value = err instanceof Error ? err.message : '加载主机列表失败'
   } finally {
     if (request === listRequest) hostsLoading.value = false
   }
@@ -404,7 +413,7 @@ async function submitHost() {
 // ============================================================================
 // Tab 1: SSH Test, Caddy Discovery & Diagnostics, Reset Fingerprint & Delete
 // ============================================================================
-const testingConn = ref(false)
+const testingConn = computed(() => !!selectedHost.value && testing.has(selectedHost.value.id))
 const testResult = ref<HostTestResult | null>(null)
 const resettingFP = ref(false)
 const discovering = ref(false)
@@ -413,27 +422,29 @@ const applyingConfig = ref(false)
 const disablingCaddy = ref(false)
 
 async function handleTestConnection() {
-  if (!selectedHost.value) return
+  if (!selectedHost.value || testingConn.value || checking.has(selectedHost.value.id)) return
+  const host = { ...selectedHost.value }
   const epoch = hostEpoch
-  testingConn.value = true
+  testing.add(host.id)
   testResult.value = null
   discoverResult.value = null
   try {
-    const res = await testHostConnection(selectedHost.value.id)
+    const res = await testHostConnection(host.id)
+    if (res.host) {
+      const updated = applyCheck(host, res.host)
+      if (!updated && selectedHost.value?.last_check_at !== res.host.last_check_at) return
+    } else if (epoch === hostEpoch) await loadHosts()
     if (epoch !== hostEpoch) return
     testResult.value = res
-    const caddyRequired = selectedHost.value.caddy_enabled
-    if (res.ssh_ok && (!caddyRequired || (res.docker_ok && res.caddy_running))) {
-      showToast('success', caddyRequired ? '主机连接与 Caddy 检测通过' : '主机 SSH 连接检测通过')
+    if (res.ssh_ok && (!host.caddy_enabled || (res.docker_ok && res.caddy_running))) {
+      showToast('success', host.caddy_enabled ? '主机连接与 Caddy 检测通过' : '主机连接检测通过')
     } else {
       showToast('warning', res.message || '连接检测存在异常，请查看排查指引')
     }
-    await loadHosts()
   } catch (err) {
-    if (epoch !== hostEpoch) return
-    showToast('error', err instanceof Error ? err.message : '连接测试失败')
+    if (epoch === hostEpoch) showToast('error', err instanceof Error ? err.message : '连接测试失败')
   } finally {
-    testingConn.value = false
+    testing.delete(host.id)
   }
 }
 
@@ -1324,9 +1335,15 @@ watch([workspace, () => selectedHost.value?.caddy_enabled], () => {
   caddyFeedback.value = caddyErrorLine.value = null
   const id = selectedHost.value?.id
   if (!id) return
-  if (activeTab.value !== 'info') void loadHostDeployments(id)
+  if (activeTab.value === 'deployments' || (activeTab.value === 'caddy' && selectedHost.value.caddy_enabled)) {
+    void loadHostDeployments(id)
+  }
   if (activeTab.value === 'caddy') void loadCaddyfile()
 }, { flush: 'sync' })
+
+watch(() => selectedHost.value?.last_check_at, (at) => {
+  if (testResult.value?.host?.last_check_at !== at) testResult.value = null
+})
 
 watch(hostDeployments, (deps) => {
   if (deps.length > 0) {
@@ -1348,7 +1365,7 @@ watch(activeTab, (tab) => {
   if (!selectedHost.value) return
   if (tab === 'deployments') {
     void loadHostDeployments(selectedHost.value.id)
-  } else if (tab === 'caddy') {
+  } else if (tab === 'caddy' && selectedHost.value.caddy_enabled) {
     void loadHostDeployments(selectedHost.value.id)
     if (!caddyLoadedOnce.value && !caddyLoading.value) {
       void loadCaddyfile()
@@ -1386,6 +1403,8 @@ onUnmounted(() => {
         <button
           type="button"
           class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-sm hover:bg-slate-50"
+          :disabled="hostsLoading"
+          title="刷新主机列表并复检超过 24 小时的连接"
           @click="loadHosts(true)"
         >
           <RefreshCw class="h-4 w-4" :class="hostsLoading ? 'animate-spin text-indigo-600' : 'text-slate-400'" />
@@ -1402,6 +1421,11 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <div v-if="listError" role="alert" class="flex flex-wrap items-center gap-3 rounded-xl bg-amber-50 p-4 text-sm text-amber-900">
+      <span>{{ listError }}{{ hosts.length ? '，当前显示上次的列表' : '' }}</span>
+      <button type="button" class="font-semibold underline" @click="loadHosts()">重试</button>
+    </div>
+
     <!-- Layout: Host Cards Selector + 3-Tab Workbench -->
     <div class="grid gap-6 lg:grid-cols-12">
       <!-- Left Column: Host List Cards -->
@@ -1410,7 +1434,7 @@ onUnmounted(() => {
           v-if="hostsLoading && hosts.length === 0"
           class="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500"
         >
-          加载主机列表...
+          正在加载主机列表…
         </div>
         <button
           v-for="h in hosts"
@@ -1446,32 +1470,7 @@ onUnmounted(() => {
           </div>
 
           <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span
-                class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ring-1 ring-inset"
-                :class="
-                  h.last_check_ok === true && recentCheck(h)
-                    ? 'bg-emerald-50 text-emerald-700 ring-emerald-600/20'
-                    : h.last_check_ok === false
-                      ? 'bg-rose-50 text-rose-700 ring-rose-600/20'
-                      : 'bg-slate-100 text-slate-600 ring-slate-500/20'
-                "
-              >
-                <span
-                  class="h-1.5 w-1.5 rounded-full"
-                  :class="
-                    h.last_check_ok === true && recentCheck(h)
-                      ? 'bg-emerald-500'
-                      : h.last_check_ok === false
-                        ? 'bg-rose-500'
-                        : 'bg-slate-400'
-                  "
-                />
-                {{ h.last_check_ok === true && recentCheck(h) ? '在线' : h.last_check_ok === false ? '检测失败' : h.last_check_at ? '待复检' : '未检测' }}
-              </span>
-              <StatusBadge v-if="h.caddy_enabled && recentCheck(h)" :status="h.caddy_status || 'unknown'" />
-              <span v-else class="rounded bg-slate-100 px-2 py-0.5 text-slate-500">未启用 Caddy</span>
-            </div>
+            <HostStatus :host="h" :recent="recent(h)" :busy="checking.has(h.id) || testing.has(h.id)" :error="checkErrors.get(h.id)" />
             <span class="text-slate-500 tabular-nums">{{ h.deployment_count }} 个部署</span>
           </div>
         </button>
@@ -1484,7 +1483,7 @@ onUnmounted(() => {
           v-if="!selectedHost"
           class="rounded-xl border border-dashed border-slate-300 bg-white p-12 text-center text-sm text-slate-500"
         >
-          请从左侧选择一台主机查看详情与 Caddy 工作台
+          {{ hostsLoading ? '正在读取主机信息…' : listError ? '暂时无法读取主机信息' : '请从左侧选择一台主机查看详情与 Caddy 工作台' }}
         </div>
 
         <div v-else class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
@@ -1593,8 +1592,18 @@ onUnmounted(() => {
               <div class="min-w-0 flex-1">
                 <div class="text-sm font-semibold text-slate-900">连通性与 Docker 环境检测</div>
                 <div class="mt-0.5 break-words text-xs text-slate-500">
-                  上次检测: {{ formatDateTime(selectedHost.last_check_at) }}
-                  <span v-if="selectedHost.last_check_msg">· {{ selectedHost.last_check_msg }}</span>
+                  <template v-if="selectedHost.last_check_at">
+                    上次检测 {{ formatDateTime(selectedHost.last_check_at) }}
+                    <span v-if="selectedHost.last_check_msg"> · {{ selectedHost.last_check_msg }}</span>
+                  </template>
+                  <template v-else>尚未检测，请点击「测试连接」确认当前配置。</template>
+                </div>
+                <div role="status" class="mt-1 text-xs">
+                  <span v-if="checking.has(selectedHost.id)" class="text-indigo-700">记录已超过 24 小时，正在后台复检…</span>
+                  <span v-else-if="checkErrors.has(selectedHost.id)" class="text-amber-800">{{ checkErrors.get(selectedHost.id) }}</span>
+                  <span v-else-if="selectedHost.last_check_at && !recent(selectedHost)" class="text-amber-800">
+                    上次结果已过期，{{ selectedHost.can_refresh_status ? '等待后台复检' : '请手动测试连接' }}。
+                  </span>
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-2">
@@ -1610,12 +1619,12 @@ onUnmounted(() => {
                 </button>
                 <button
                   type="button"
-                  :disabled="testingConn"
+                  :disabled="testingConn || checking.has(selectedHost.id)"
                   class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
                   @click="handleTestConnection"
                 >
                   <Sparkles class="h-3.5 w-3.5" />
-                  {{ testingConn ? '检测中...' : '测试连接' }}
+                  {{ testingConn ? '检测中…' : checking.has(selectedHost.id) ? '复检中…' : '测试连接' }}
                 </button>
               </div>
             </div>

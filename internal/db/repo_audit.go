@@ -117,7 +117,7 @@ func (d *DB) GetDashboardCounts(ctx context.Context) (model.CertHealthStats, mod
 			COUNT(*),
 			COALESCE(SUM(CASE WHEN last_check_ok = 1 AND julianday(last_check_at)>=julianday('now','-24 hours') THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN last_check_ok = 0 THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN caddy_status = 'running' AND julianday(last_check_at)>=julianday('now','-24 hours') THEN 1 ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN caddy_enabled = 1 AND caddy_status = 'running' AND julianday(last_check_at)>=julianday('now','-24 hours') THEN 1 ELSE 0 END), 0)
 		FROM hosts
 	`).Scan(&hs.Total, &hs.Reachable, &hs.Unreachable, &hs.CaddyRunning)
 	if err != nil {

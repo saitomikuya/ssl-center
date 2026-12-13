@@ -235,6 +235,30 @@ type Host struct {
 	UpdatedAt               time.Time  `json:"updated_at"`
 }
 
+// SameCheckTarget excludes display names and paths that do not affect the
+// connection or container state. Changing credentials invalidates a check.
+func (h *Host) SameCheckTarget(other *Host) bool {
+	return h.ID == other.ID && h.Mode == other.Mode && h.IsLocal == other.IsLocal &&
+		h.Host == other.Host && h.Port == other.Port && h.Username == other.Username && h.AuthType == other.AuthType &&
+		h.SSHPrivateKeyEnc == other.SSHPrivateKeyEnc && h.SSHPasswordEnc == other.SSHPasswordEnc &&
+		h.SSHPassphraseEnc == other.SSHPassphraseEnc && h.HostKeyPolicy == other.HostKeyPolicy &&
+		h.HostKeyFingerprint == other.HostKeyFingerprint && h.CaddyEnabled == other.CaddyEnabled &&
+		h.CaddyContainer == other.CaddyContainer
+}
+
+// CanRefreshStatus limits unattended checks to previously tested hosts.
+// Never accept or pin an SSH key merely because someone opened a page.
+func (h *Host) CanRefreshStatus() bool {
+	if h.LastCheckAt == nil || h.LastCheckOK == nil {
+		return false
+	}
+	if h.IsLocal && h.Mode == HostModeLocal {
+		return true
+	}
+	return h.Mode == HostModeSSH && h.HostKeyFingerprint != "" &&
+		(h.HostKeyPolicy == HostKeyPolicyTOFU || h.HostKeyPolicy == HostKeyPolicyStrict)
+}
+
 // Deployment maps to table `deployments`.
 type Deployment struct {
 	SyncState           string     `json:"sync_state"`
@@ -636,6 +660,7 @@ type HostDTO struct {
 	LastCheckOK             *bool      `json:"last_check_ok,omitempty"`
 	LastCheckMsg            string     `json:"last_check_msg"`
 	CaddyStatus             string     `json:"caddy_status"`
+	CanRefreshStatus        bool       `json:"can_refresh_status"`
 	DeploymentCount         int        `json:"deployment_count"`
 	CreatedAt               time.Time  `json:"created_at"`
 	UpdatedAt               time.Time  `json:"updated_at"`

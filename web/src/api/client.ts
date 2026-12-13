@@ -53,7 +53,7 @@ function handleGlobalError(status: number, code: string, message: string, opts: 
     return
   }
 
-  if (status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
+  if (status === 403 && code === 'PASSWORD_CHANGE_REQUIRED' && !opts.skipAuthRedirect) {
     authState.mustChangePassword = true
     if (window.location.pathname !== '/change-password') {
       showToast('warning', '检测到初始密码尚未修改，请先修改管理员密码')

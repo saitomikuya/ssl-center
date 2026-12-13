@@ -9,8 +9,8 @@ import type {
   UpdateHostRequest,
 } from '@/types/api'
 
-export function listHosts() {
-  return apiRequest<HostDTO[]>('/hosts')
+export function listHosts(checkingSession = false) {
+  return apiRequest<HostDTO[]>('/hosts', { skipAuthRedirect: checkingSession, suppressGlobalToast: checkingSession })
 }
 
 export function getHost(id: number) {
@@ -34,6 +34,12 @@ export function updateHost(id: number, req: UpdateHostRequest) {
 export function deleteHost(id: number) {
   return apiRequest<{ deleted: boolean }>(`/hosts/${id}`, {
     method: 'DELETE',
+  })
+}
+
+export function refreshHostStatus(id: number, signal: AbortSignal) {
+  return apiRequest<HostDTO>(`/hosts/${id}/refresh-status`, {
+    method: 'POST', signal, timeoutMs: 15000, suppressGlobalToast: true,
   })
 }
 
