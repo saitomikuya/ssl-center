@@ -38,6 +38,7 @@ function toggleChecklist() {
 }
 
 async function loadDashboard() {
+  if (loading.value) return
   loading.value = true
   errorMsg.value = ''
   try {
@@ -95,6 +96,7 @@ const actions = computed(() => {
     { name: '未验证目标', count: stats.total - stats.success, link: '/certificates?filter=sync', urgent: false },
   ]
 })
+const activeActions = computed(() => actions.value.filter((a) => a.count > 0))
 function localTime(iso: string) {
   if (!iso) return '暂无记录'
   try {
@@ -235,15 +237,10 @@ function handleAuditClick(ev: AuditEvent) {
 </script>
 
 <template>
-  <div class="space-y-6">
+  <div class="space-y-5">
     <!-- Header -->
-    <div class="flex flex-wrap items-center justify-between gap-4">
-      <div>
-        <h1 class="text-2xl font-bold tracking-tight text-slate-900">运维概览</h1>
-        <p class="mt-1 text-sm text-slate-500">
-          证书续期、部署验证与主机状态
-        </p>
-      </div>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <h1 class="text-2xl font-bold tracking-tight text-slate-900">运维概览</h1>
       <button
         type="button"
         class="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-sm transition hover:bg-slate-50"
@@ -262,62 +259,63 @@ function handleAuditClick(ev: AuditEvent) {
       {{ errorMsg }}
     </div>
 
-    <section v-if="data?.attention" class="space-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+    <section v-if="data?.attention" class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:px-5 sm:py-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <h2 class="font-semibold text-slate-900">巡检与待办</h2>
-        <span class="text-xs text-slate-600">更新于 {{ localTime(data.attention.as_of) }} · {{ data.attention.timezone }}</span>
+        <div class="flex flex-wrap items-center gap-2.5">
+          <h2 class="text-sm font-semibold text-slate-900">巡检与待办</h2>
+          <span
+            v-if="activeActions.length === 0"
+            class="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700"
+          >
+            <CheckCircle2 class="h-3.5 w-3.5" />
+            系统正常
+          </span>
+        </div>
+        <span class="text-xs text-slate-500">更新于 {{ localTime(data.attention.as_of) }} · {{ data.attention.timezone }}</span>
       </div>
-      <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
-        <router-link v-for="a in actions" :key="a.name" :to="a.link"
+
+      <div v-if="activeActions.length > 0" class="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        <router-link v-for="a in activeActions" :key="a.name" :to="a.link"
           class="group rounded-lg border p-3 transition hover:border-indigo-400"
-          :class="a.count && a.urgent ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-slate-100 bg-slate-50 text-slate-700'">
+          :class="a.urgent ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-slate-200 bg-slate-50 text-slate-700'">
           <span class="flex items-start justify-between gap-1 text-xs font-medium">{{ a.name }}
             <ArrowRight class="h-3.5 w-3.5 shrink-0 group-hover:text-indigo-700" />
           </span>
-          <strong class="mt-2 block text-2xl tabular-nums">{{ a.count }}</strong>
+          <strong class="mt-1.5 block text-xl tabular-nums">{{ a.count }}</strong>
         </router-link>
       </div>
-      <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-600">
+
+      <div class="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-600">
         <span>上次完成 {{ localTime(data.attention.last_inspection) }}</span>
         <span>下次计划 {{ localTime(data.attention.next_inspection) }}</span>
-        <router-link v-if="!data.attention.has_alerts" to="/settings#webhooks" class="inline-flex items-center gap-1 font-medium text-amber-800">
-          <AlertTriangle class="h-4 w-4" /> 未启用告警，前往配置
+        <router-link v-if="!data.attention.has_alerts" to="/settings?tab=alerts#webhooks" class="inline-flex items-center gap-1 font-medium text-amber-800 hover:underline">
+          <AlertTriangle class="h-3.5 w-3.5" /> 未启用告警，前往配置
         </router-link>
       </div>
     </section>
 
-    <!-- Collapsible Onboarding Checklist -->
+    <!-- Collapsible Onboarding Checklist (hidden once all steps completed) -->
     <section
-      v-if="checklistItems.length > 0"
+      v-if="checklistItems.length > 0 && completedChecklistCount < checklistItems.length"
       class="overflow-hidden rounded-xl border border-indigo-100 bg-white shadow-sm"
     >
       <button
         type="button"
-        class="flex w-full items-center justify-between bg-gradient-to-r from-indigo-50/80 via-white to-white px-5 py-3.5 text-left transition hover:bg-indigo-50/40"
+        class="flex w-full items-center justify-between bg-gradient-to-r from-indigo-50/80 via-white to-white px-5 py-3 text-left transition hover:bg-indigo-50/40"
         @click="toggleChecklist"
       >
         <div class="flex items-center gap-3">
-          <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white">
-            <Rocket class="h-4 w-4" />
+          <span class="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-white">
+            <Rocket class="h-3.5 w-3.5" />
           </span>
-          <div>
-            <div class="flex items-center gap-2">
-              <h2 class="text-sm font-semibold text-slate-900">配置引导</h2>
-              <span
-                class="rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums"
-                :class="
-                  completedChecklistCount === checklistItems.length
-                    ? 'bg-emerald-100 text-emerald-700'
-                    : 'bg-indigo-100 text-indigo-700'
-                "
-              >
-                {{ completedChecklistCount }}/{{ checklistItems.length }}
-              </span>
-            </div>
-            <p class="text-xs text-slate-500">按顺序完成 CA、DNS、主机、证书与部署目标配置</p>
+          <div class="flex items-center gap-2">
+            <h2 class="text-sm font-semibold text-slate-900">配置引导</h2>
+            <span class="rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-semibold text-indigo-700 tabular-nums">
+              {{ completedChecklistCount }}/{{ checklistItems.length }}
+            </span>
           </div>
         </div>
-        <div class="flex items-center gap-2 text-xs font-medium text-slate-500">
+        <div class="flex items-center gap-1.5 text-xs font-medium text-slate-500">
           <span class="shrink-0 whitespace-nowrap">{{ checklistCollapsed ? '展开' : '收起' }}</span>
           <ChevronDown v-if="checklistCollapsed" class="h-4 w-4" />
           <ChevronUp v-else class="h-4 w-4" />
@@ -341,7 +339,7 @@ function handleAuditClick(ev: AuditEvent) {
             <CheckCircle2 v-if="item.done" class="h-4 w-4 text-emerald-600" />
             <Circle v-else class="h-4 w-4 text-slate-300 group-hover:text-indigo-500" />
           </div>
-          <div class="mt-2.5 flex items-center justify-between gap-2">
+          <div class="mt-2 flex items-center justify-between gap-2">
             <span class="text-sm font-medium text-slate-800">{{ item.title }}</span>
             <ArrowRight class="h-3.5 w-3.5 shrink-0 text-slate-400 transition group-hover:translate-x-0.5 group-hover:text-indigo-600" />
           </div>
@@ -349,24 +347,24 @@ function handleAuditClick(ev: AuditEvent) {
       </div>
     </section>
 
-    <!-- Summary Cards -->
-    <div v-if="data" class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+    <!-- 3 Consolidated Summary Cards -->
+    <div v-if="data" class="grid gap-4 sm:grid-cols-3">
       <!-- Certificates -->
       <router-link
         to="/certificates"
-        class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm transition hover:border-indigo-200"
+        class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-indigo-200 sm:p-5"
       >
         <div class="flex items-center justify-between">
           <span class="text-sm font-medium text-slate-500">证书健康</span>
-          <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
-            <ShieldCheck class="h-5 w-5" />
+          <div class="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+            <ShieldCheck class="h-4 w-4" />
           </div>
         </div>
-        <div class="mt-3 flex items-baseline gap-2">
+        <div class="mt-2.5 flex items-baseline gap-2">
           <span class="text-3xl font-bold text-slate-900 tabular-nums">{{ data.cert_stats.total }}</span>
           <span class="text-xs text-slate-500">张证书</span>
         </div>
-        <div class="mt-4 flex flex-wrap gap-2 text-xs tabular-nums">
+        <div class="mt-3 flex flex-wrap gap-1.5 text-xs tabular-nums">
           <span class="rounded-md bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
             有效 {{ data.cert_stats.valid }}
           </span>
@@ -379,27 +377,30 @@ function handleAuditClick(ev: AuditEvent) {
           >
             异常 {{ certIssueCount }}
           </span>
+          <span v-if="data.cert_stats.pending > 0" class="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-600">
+            待签发 {{ data.cert_stats.pending }}
+          </span>
         </div>
       </router-link>
 
-      <!-- Hosts -->
+      <!-- Hosts & Caddy -->
       <router-link
         to="/hosts"
-        class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm transition hover:border-indigo-200"
+        class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-indigo-200 sm:p-5"
       >
         <div class="flex items-center justify-between">
-          <span class="text-sm font-medium text-slate-500">主机资产</span>
-          <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-50 text-sky-600">
-            <Server class="h-5 w-5" />
+          <span class="text-sm font-medium text-slate-500">主机与 Caddy</span>
+          <div class="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-50 text-sky-600">
+            <Server class="h-4 w-4" />
           </div>
         </div>
-        <div class="mt-3 flex items-baseline gap-2">
+        <div class="mt-2.5 flex items-baseline gap-2">
           <span class="text-3xl font-bold text-slate-900 tabular-nums">{{ data.host_stats.total }}</span>
           <span class="text-xs text-slate-500">台主机</span>
         </div>
-        <div class="mt-4 flex flex-wrap gap-2 text-xs tabular-nums">
+        <div class="mt-3 flex flex-wrap gap-1.5 text-xs tabular-nums">
           <span class="rounded-md bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
-            24 小时内连通 {{ data.host_stats.reachable }}
+            在线 {{ data.host_stats.reachable }}
           </span>
           <span class="rounded-md bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700">
             Caddy 运行 {{ data.host_stats.caddy_running }}
@@ -408,72 +409,40 @@ function handleAuditClick(ev: AuditEvent) {
             v-if="data.host_stats.unreachable > 0"
             class="rounded-md bg-rose-50 px-2 py-0.5 font-medium text-rose-700"
           >
-            上次失败 {{ data.host_stats.unreachable }}
+            检测失败 {{ data.host_stats.unreachable }}
           </span>
         </div>
       </router-link>
 
-      <!-- Deployments -->
+      <!-- Deployment Verification (merged) -->
       <router-link
-        to="/certificates"
-        class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm transition hover:border-indigo-200"
+        to="/certificates?filter=sync"
+        class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-indigo-200 sm:p-5"
       >
         <div class="flex items-center justify-between">
-          <span class="text-sm font-medium text-slate-500">已启用部署目标</span>
-          <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600">
-            <Activity class="h-5 w-5" />
-          </div>
-        </div>
-        <div class="mt-3 flex items-baseline gap-2">
-          <span class="text-3xl font-bold text-slate-900 tabular-nums">{{ data.deployment_stats.total }}</span>
-          <span class="text-xs text-slate-500">个绑定目标</span>
-        </div>
-        <div class="mt-4 flex flex-wrap gap-2 text-xs tabular-nums">
-          <span class="rounded-md bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
-            已验证 {{ data.deployment_stats.success }}
-          </span>
-          <span
-            class="rounded-md px-2 py-0.5 font-medium"
-            :class="
-              data.deployment_stats.failed > 0
-                ? 'bg-rose-50 text-rose-700'
-                : 'bg-slate-100 text-slate-600'
-            "
-          >
-            失败 {{ data.deployment_stats.failed }}
-          </span>
-          <span class="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-600">
-            未验证 {{ data.deployment_stats.pending }}
-          </span>
-        </div>
-      </router-link>
-
-      <!-- Sync Overview -->
-      <router-link to="/certificates?filter=sync" class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm transition hover:border-indigo-200">
-        <div class="flex items-center justify-between">
-          <span class="text-sm font-medium text-slate-500">指纹验证率</span>
+          <span class="text-sm font-medium text-slate-500">部署验证</span>
           <div
-            class="flex h-9 w-9 items-center justify-center rounded-lg"
+            class="flex h-8 w-8 items-center justify-center rounded-lg"
             :class="
               data.deployment_stats.failed > 0
                 ? 'bg-amber-50 text-amber-600'
                 : 'bg-emerald-50 text-emerald-600'
             "
           >
-            <AlertTriangle v-if="data.deployment_stats.failed > 0" class="h-5 w-5" />
-            <CheckCircle2 v-else class="h-5 w-5" />
+            <AlertTriangle v-if="data.deployment_stats.failed > 0" class="h-4 w-4" />
+            <Activity v-else class="h-4 w-4" />
           </div>
         </div>
-        <div class="mt-3 flex items-baseline gap-2">
+        <div class="mt-2.5 flex items-baseline gap-2">
           <span class="text-3xl font-bold text-slate-900 tabular-nums">
             {{ deploySuccessRate === null ? '—' : `${deploySuccessRate}%` }}
           </span>
-          <span class="text-xs text-slate-500">
-            {{ deploySuccessRate === null ? '暂无部署目标' : '启用目标已验证' }}
+          <span class="text-xs text-slate-500 tabular-nums">
+            {{ deploySuccessRate === null ? '暂无启用目标' : `${data.deployment_stats.success}/${data.deployment_stats.total} 已验证` }}
           </span>
         </div>
-        <div class="mt-4">
-          <div class="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+        <div class="mt-3 space-y-1.5">
+          <div class="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
             <div
               class="h-full rounded-full transition-all duration-500"
               :class="
@@ -486,9 +455,25 @@ function handleAuditClick(ev: AuditEvent) {
               :style="{ width: `${deploySuccessRate ?? 0}%` }"
             />
           </div>
-          <div class="mt-1.5 flex justify-between text-[11px] text-slate-500 tabular-nums">
-            <span>待签发证书: {{ data.cert_stats.pending }}</span>
-            <span>失败目标: {{ data.deployment_stats.failed }}</span>
+          <div class="flex flex-wrap gap-1.5 text-xs tabular-nums">
+            <span
+              v-if="data.deployment_stats.failed > 0"
+              class="rounded-md bg-rose-50 px-2 py-0.5 font-medium text-rose-700"
+            >
+              失败 {{ data.deployment_stats.failed }}
+            </span>
+            <span
+              v-if="data.deployment_stats.pending > 0"
+              class="rounded-md bg-amber-50 px-2 py-0.5 font-medium text-amber-700"
+            >
+              未验证 {{ data.deployment_stats.pending }}
+            </span>
+            <span
+              v-if="data.deployment_stats.total > 0 && data.deployment_stats.failed === 0 && data.deployment_stats.pending === 0"
+              class="text-[11px] text-emerald-700"
+            >
+              全部启用目标指纹一致
+            </span>
           </div>
         </div>
       </router-link>
@@ -496,37 +481,36 @@ function handleAuditClick(ev: AuditEvent) {
 
     <!-- Audit Event Stream -->
     <section class="rounded-xl border border-slate-200 bg-white shadow-sm">
-      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
-        <div>
-          <h2 class="text-base font-semibold text-slate-900">近期运维事件流</h2>
-          <p class="text-xs text-slate-500">最近 30 条签发、部署、Caddy 变更与安全审计记录</p>
-        </div>
+      <div class="flex flex-col gap-3 border-b border-slate-200 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+        <h2 class="text-base font-semibold text-slate-900">近期运维事件流</h2>
 
-        <select v-model="targetFilter" aria-label="筛选审计对象" class="rounded-lg border border-slate-300 px-2 py-1.5 text-sm" @change="expanded = false">
-          <option value="">全部对象</option>
-          <option v-for="type in targetOptions" :key="type" :value="type">{{ targets[type] || type }}</option>
-        </select>
-        <div class="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 text-xs font-medium">
-          <button
-            v-for="lv in [
-              { id: 'all', label: '全部' },
-              { id: 'info', label: '信息' },
-              { id: 'warn', label: '警告' },
-              { id: 'error', label: '错误' },
-            ] as const"
-            :key="lv.id"
-            type="button"
-            class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition"
-            :class="
-              levelFilter === lv.id
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            "
-            :aria-pressed="levelFilter === lv.id" @click="levelFilter = lv.id; expanded = false"
-          >
-            <span>{{ lv.label }}</span>
-            <span class="text-[11px] text-slate-400 tabular-nums">{{ levelCounts[lv.id] }}</span>
-          </button>
+        <div class="flex flex-wrap items-center gap-2">
+          <select v-model="targetFilter" aria-label="筛选审计对象" class="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs sm:text-sm" @change="expanded = false">
+            <option value="">全部对象</option>
+            <option v-for="type in targetOptions" :key="type" :value="type">{{ targets[type] || type }}</option>
+          </select>
+          <div class="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 text-xs font-medium">
+            <button
+              v-for="lv in [
+                { id: 'all', label: '全部' },
+                { id: 'info', label: '信息' },
+                { id: 'warn', label: '警告' },
+                { id: 'error', label: '错误' },
+              ] as const"
+              :key="lv.id"
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md px-2 py-1 transition"
+              :class="
+                levelFilter === lv.id
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              "
+              :aria-pressed="levelFilter === lv.id" @click="levelFilter = lv.id; expanded = false"
+            >
+              <span>{{ lv.label }}</span>
+              <span class="text-[11px] text-slate-400 tabular-nums">{{ levelCounts[lv.id] }}</span>
+            </button>
+          </div>
         </div>
       </div>
 

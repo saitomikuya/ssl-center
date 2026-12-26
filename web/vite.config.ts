@@ -60,13 +60,5 @@ export default defineConfig({
   build: {
     outDir: '../internal/web/dist',
     emptyOutDir: true,
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          // Sharing a single icon chunk avoids five tiny module requests on /hosts.
-          if (id.includes('/lucide-vue-next/dist/esm/icons/')) return 'icons'
-        },
-      },
-    },
   },
 })

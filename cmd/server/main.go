@@ -29,9 +29,139 @@ import (
 )
 
 const (
-	defaultLogPruneInterval = 24 * time.Hour
-	shutdownGracePeriod     = 8 * time.Second
+	defaultLogPruneInterval    = 24 * time.Hour
+	defaultHostRefreshDelay    = 30 * time.Second
+	defaultHostRefreshInterval = 4 * time.Hour
+	shutdownGracePeriod        = 8 * time.Second
 )
+
+type hostStatusChecker interface {
+	CheckHostStatus(context.Context, *model.Host) model.HostStatus
+}
+
+// refreshStaleHostsOnce checks previously verified hosts whose last check is
+// older than interval using bounded concurrency and non-blocking locks.
+func refreshStaleHostsOnce(
+	ctx context.Context,
+	database *db.DB,
+	transport model.RemoteTransport,
+	maint model.MaintenanceCoordinator,
+	logger *slog.Logger,
+	interval time.Duration,
+) int {
+	checker, ok := transport.(hostStatusChecker)
+	if !ok || database == nil {
+		return 0
+	}
+	if (maint != nil && maint.IsActive()) || database.Blocked() || !database.Traffic.TryRLock() {
+		return 0
+	}
+	defer database.Traffic.RUnlock()
+
+	hosts, err := database.ListHosts(ctx)
+	if err != nil {
+		if ctx.Err() == nil && logger != nil {
+			logger.Warn("host status refresh: list hosts failed", "error", err)
+		}
+		return 0
+	}
+
+	var due []model.Host
+	for _, h := range hosts {
+		if h.CanRefreshStatus() && time.Since(*h.LastCheckAt) >= interval {
+			due = append(due, h)
+		}
+	}
+	if len(due) == 0 {
+		return 0
+	}
+
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		refreshed int
+		jobs      = make(chan model.Host, len(due))
+	)
+	for _, h := range due {
+		jobs <- h
+	}
+	close(jobs)
+
+	workers := min(3, len(due))
+	for range workers {
+		wg.Go(func() {
+			for host := range jobs {
+				if ctx.Err() != nil || (maint != nil && maint.IsActive()) || database.Blocked() {
+					return
+				}
+				release, lockErr := database.Operations.Acquire(ctx, "host-check", host.ID, false)
+				if lockErr != nil {
+					continue
+				}
+				checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				status := checker.CheckHostStatus(checkCtx, &host)
+				timedOut := checkCtx.Err() != nil
+				cancel()
+				if ctx.Err() != nil {
+					release()
+					return
+				}
+				if timedOut {
+					status = model.HostStatus{Message: "后台复检超时，请测试连接查看详情", CaddyStatus: model.CaddyStatusUnknown}
+				}
+				if saveErr := database.SaveHostStatus(ctx, &host, status); saveErr != nil && !errors.Is(saveErr, db.ErrConflict) {
+					if logger != nil {
+						logger.Warn("host status refresh: save failed", "host_id", host.ID, "error", saveErr)
+					}
+				} else if saveErr == nil {
+					mu.Lock()
+					refreshed++
+					mu.Unlock()
+				}
+				release()
+			}
+		})
+	}
+	wg.Wait()
+	if refreshed > 0 && logger != nil {
+		logger.Info("background host status refresh completed", "count", refreshed)
+	}
+	return refreshed
+}
+
+func runHostStatusRefresher(
+	ctx context.Context,
+	database *db.DB,
+	transport model.RemoteTransport,
+	maint model.MaintenanceCoordinator,
+	logger *slog.Logger,
+	initialDelay, interval time.Duration,
+) {
+	if interval <= 0 {
+		interval = defaultHostRefreshInterval
+	}
+	if initialDelay > 0 {
+		timer := time.NewTimer(initialDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	refreshStaleHostsOnce(ctx, database, transport, maint, logger, interval)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			refreshStaleHostsOnce(ctx, database, transport, maint, logger, interval)
+		}
+	}
+}
 
 var logOutput io.Writer = os.Stdout
 
@@ -113,6 +243,7 @@ type appRuntime struct {
 	logger    *slog.Logger
 	issuer    *acme.Issuer
 	notifier  *notify.WebhookNotifier
+	transport model.RemoteTransport
 	maint     model.MaintenanceCoordinator
 	scheduler *acme.Scheduler
 	pruner    *logPruner
@@ -248,7 +379,7 @@ func initApp(ctx context.Context, cfg *config.Config) (*appRuntime, error) {
 		redactOut: redactOut,
 		logger:    logger,
 		issuer:    issuer,
-		scheduler: scheduler, notifier: notifier, maint: maint,
+		scheduler: scheduler, notifier: notifier, transport: transport, maint: maint,
 		pruner: pruner,
 		router: router,
 	}, nil
@@ -307,6 +438,10 @@ func run(ctx context.Context, cfg *config.Config) error {
 		defer bgWg.Done()
 		runDailyLogPruner(bgCtx, app.pruner, defaultLogPruneInterval, app.logger)
 	}()
+
+	bgWg.Go(func() {
+		runHostStatusRefresher(bgCtx, app.db, app.transport, app.maint, app.logger, defaultHostRefreshDelay, defaultHostRefreshInterval)
+	})
 
 	serveErrCh := make(chan error, 1)
 	go func() {

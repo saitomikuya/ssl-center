@@ -285,7 +285,9 @@ async function run(browser) {
 
   page.on('dialog', d => d.accept())
   await page.getByRole('link', { name:'系统设置' }).click()
-  await visible('通知投递与存储')
+  await visible('存储用量与外部路径')
+  await button('告警与投递').click()
+  await visible('通知投递记录')
   await page.setViewportSize({ width: 320, height: 780 })
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   assert(!(await page.locator('#navigation').isVisible()))

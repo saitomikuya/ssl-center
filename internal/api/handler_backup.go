@@ -100,7 +100,17 @@ func (h *BackupHandler) Restore(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var password string
-	var fileReader io.ReadCloser
+	var tmpFile *os.File
+	var tmpPath string
+	defer func() {
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+		}
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
 	for {
 		part, partErr := mr.NextPart()
 		if errors.Is(partErr, io.EOF) {
@@ -110,28 +120,59 @@ func (h *BackupHandler) Restore(w http.ResponseWriter, r *http.Request) {
 			Fail(w, http.StatusBadRequest, CodeBadRequest, "Failed to read multipart upload: "+partErr.Error(), nil)
 			return
 		}
-		if part.FormName() == "password" {
+		switch part.FormName() {
+		case "password":
 			data, err := io.ReadAll(io.LimitReader(part, 1025))
+			_ = part.Close()
 			if err != nil || len(data) > 1024 {
-				Fail(w, 400, CodeBadRequest, "备份口令格式错误", nil)
+				Fail(w, http.StatusBadRequest, CodeBadRequest, "备份口令格式错误", nil)
 				return
 			}
 			password = string(data)
+		case "file":
+			if tmpFile != nil {
+				_ = part.Close()
+				Fail(w, http.StatusBadRequest, CodeBadRequest, "Multiple 'file' form fields are not supported", nil)
+				return
+			}
+			if err := os.MkdirAll(h.cfg.TmpDir(), 0o700); err != nil {
+				_ = part.Close()
+				Fail(w, http.StatusInternalServerError, CodeInternalError, "Failed to prepare restore temp directory", nil)
+				return
+			}
+			f, err := os.CreateTemp(h.cfg.TmpDir(), "restore-upload-*")
+			if err != nil {
+				_ = part.Close()
+				Fail(w, http.StatusInternalServerError, CodeInternalError, "Failed to create restore temp file", nil)
+				return
+			}
+			tmpFile = f
+			tmpPath = f.Name()
+			n, copyErr := io.Copy(tmpFile, io.LimitReader(part, backup.DefaultMaxBackupBytes+1))
+			_ = part.Close()
+			if copyErr != nil {
+				Fail(w, http.StatusBadRequest, CodeBadRequest, "Failed to read backup file: "+copyErr.Error(), nil)
+				return
+			}
+			if n > backup.DefaultMaxBackupBytes {
+				Fail(w, http.StatusBadRequest, CodeBadRequest, "Backup file exceeds maximum allowed size", nil)
+				return
+			}
+		default:
+			_ = part.Close()
 		}
-		if part.FormName() == "file" {
-			fileReader = part
-			break
-		}
-		_ = part.Close()
 	}
 
-	if fileReader == nil {
+	if tmpFile == nil {
 		Fail(w, http.StatusBadRequest, CodeBadRequest, "Missing 'file' form field in multipart upload", nil)
 		return
 	}
-	defer func() { _ = fileReader.Close() }()
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		Fail(w, http.StatusInternalServerError, CodeInternalError, "Failed to rewind uploaded backup file", nil)
+		return
+	}
 
-	res, err := h.svc.Restore(r.Context(), fileReader, password, ClientIPFromContext(r.Context()))
+	res, err := h.svc.Restore(r.Context(), tmpFile, password, ClientIPFromContext(r.Context()))
 	if err != nil {
 		var ve *backup.ValidationError
 		switch {

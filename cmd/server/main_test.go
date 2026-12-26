@@ -416,3 +416,122 @@ func TestPartialMountAndWrongKeyFailBeforeCleanup(t *testing.T) {
 		t.Fatal("key failure ran cleanup")
 	}
 }
+
+type fakeHostRefresherTransport struct {
+	mu      sync.Mutex
+	checked []int64
+}
+
+func (f *fakeHostRefresherTransport) TestConnection(context.Context, *model.Host) (*model.HostTestResult, error) {
+	return &model.HostTestResult{}, nil
+}
+func (f *fakeHostRefresherTransport) ReadFile(context.Context, *model.Host, string) ([]byte, error) {
+	return nil, nil
+}
+func (f *fakeHostRefresherTransport) WriteFileAtomic(context.Context, *model.Host, string, []byte, uint32) error {
+	return nil
+}
+func (f *fakeHostRefresherTransport) WriteFileInPlace(context.Context, *model.Host, string, []byte) error {
+	return nil
+}
+func (f *fakeHostRefresherTransport) RemoveFile(context.Context, *model.Host, string) error {
+	return nil
+}
+func (f *fakeHostRefresherTransport) Exec(context.Context, *model.Host, string) (*model.ExecResult, error) {
+	return &model.ExecResult{}, nil
+}
+func (f *fakeHostRefresherTransport) ExecWithStdin(context.Context, *model.Host, string, []byte) (*model.ExecResult, error) {
+	return &model.ExecResult{}, nil
+}
+func (f *fakeHostRefresherTransport) CheckHostStatus(_ context.Context, h *model.Host) model.HostStatus {
+	f.mu.Lock()
+	f.checked = append(f.checked, h.ID)
+	f.mu.Unlock()
+	return model.HostStatus{OK: true, CaddyStatus: model.CaddyStatusRunning, Message: "refreshed"}
+}
+
+func TestRunHostStatusRefresher(t *testing.T) {
+	d, err := db.Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	ctx := t.Context()
+	local, err := d.GetLocalHost(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark local host stale (>4h ago) so it qualifies for refresh.
+	staleAt := time.Now().UTC().Add(-5 * time.Hour)
+	if err := d.UpdateHostCheckResult(ctx, local.ID, true, "old", model.CaddyStatusRunning, staleAt); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an untested SSH host — must NOT be checked by background refresher.
+	untested := &model.Host{
+		Name:          "Untested",
+		Mode:          model.HostModeSSH,
+		Host:          "10.0.0.99",
+		Port:          22,
+		Username:      "root",
+		AuthType:      model.HostAuthKey,
+		HostKeyPolicy: model.HostKeyPolicyTOFU,
+	}
+	if _, err := d.CreateHost(ctx, untested); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a recently checked pinned SSH host — must NOT be refreshed yet.
+	freshSSH := &model.Host{
+		Name:               "Fresh",
+		Mode:               model.HostModeSSH,
+		Host:               "10.0.0.100",
+		Port:               22,
+		Username:           "root",
+		AuthType:           model.HostAuthKey,
+		HostKeyPolicy:      model.HostKeyPolicyTOFU,
+		HostKeyFingerprint: "SHA256:freshfp",
+	}
+	freshID, err := d.CreateHost(ctx, freshSSH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateHostCheckResult(ctx, freshID, true, "recent", model.CaddyStatusRunning, time.Now().UTC().Add(-10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	transport := &fakeHostRefresherTransport{}
+	count := refreshStaleHostsOnce(ctx, d, transport, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), 4*time.Hour)
+	if count != 1 {
+		t.Fatalf("refreshed count = %d, want 1", count)
+	}
+	transport.mu.Lock()
+	gotChecked := append([]int64(nil), transport.checked...)
+	transport.mu.Unlock()
+	if len(gotChecked) != 1 || gotChecked[0] != local.ID {
+		t.Fatalf("checked hosts = %v, want [%d]", gotChecked, local.ID)
+	}
+
+	updatedLocal, err := d.GetHost(ctx, local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updatedLocal.LastCheckMsg != "refreshed" {
+		t.Fatalf("local LastCheckMsg = %q, want refreshed", updatedLocal.LastCheckMsg)
+	}
+
+	// Cancelled context exits immediately without blocking on initialDelay.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runHostStatusRefresher(cancelCtx, d, transport, nil, nil, 10*time.Minute, 4*time.Hour)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runHostStatusRefresher did not exit immediately on cancelled context")
+	}
+}

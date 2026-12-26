@@ -26,7 +26,7 @@ export function useJobHistory(onComplete: (cert: number) => void) {
   const liveStages = ref<CertJobStage[]>(DEFAULT_STAGES)
   const liveLogs = ref<string[]>([])
   const truncated = ref(false)
-  const streamMode = ref<'idle' | 'sse' | 'polling' | 'done'>('idle')
+  const streamMode = ref<'idle' | 'loading' | 'sse' | 'polling' | 'done'>('idle')
   let listing: AbortController | undefined
   let detail: AbortController | undefined
   let source: EventSource | undefined
@@ -84,6 +84,12 @@ export function useJobHistory(onComplete: (cert: number) => void) {
     detail = new AbortController()
     const { signal } = detail
     activeJob.value = { ...job }
+    streamMode.value = 'loading'
+    if (job.stages?.length) {
+      liveStages.value = job.stages
+    } else if (job.status === 'success') {
+      liveStages.value = DEFAULT_STAGES.map(s => ({ ...s, status: 'success' }))
+    }
     const id = job.id
     const hadWork = !finished(job.status)
     let offset = 0
@@ -143,7 +149,11 @@ export function useJobHistory(onComplete: (cert: number) => void) {
         jobError.value = ''
         append(fresh.logs || '', fresh.log_offset || 0)
         activeJob.value = fresh
-        if (fresh.stages?.length) liveStages.value = fresh.stages
+        if (fresh.stages?.length) {
+          liveStages.value = fresh.stages
+        } else if (fresh.status === 'success') {
+          liveStages.value = DEFAULT_STAGES.map(s => ({ ...s, status: 'success' }))
+        }
         const summary = jobs.value.find(j => j.id === id)
         if (summary) summary.status = fresh.status
         if (finished(fresh.status)) {
@@ -160,7 +170,10 @@ export function useJobHistory(onComplete: (cert: number) => void) {
       } catch (e) {
         if (signal.aborted) return
         jobError.value = e instanceof Error ? e.message : '读取任务失败'
-        if (e instanceof ApiError && [401,403,404].includes(e.status)) return
+        if (e instanceof ApiError && [401,403,404].includes(e.status)) {
+          streamMode.value = 'idle'
+          return
+        }
         delay = Math.min(30000, delay * 2)
       }
       streamMode.value = 'polling'

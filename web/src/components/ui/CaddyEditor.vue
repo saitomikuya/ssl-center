@@ -1,9 +1,26 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from 'vue'
-import { basicSetup } from 'codemirror'
-import { EditorView, keymap, Decoration, type DecorationSet } from '@codemirror/view'
+import {
+  EditorView,
+  keymap,
+  Decoration,
+  type DecorationSet,
+  lineNumbers,
+  highlightActiveLineGutter,
+  highlightSpecialChars,
+  drawSelection,
+  dropCursor,
+  highlightActiveLine,
+} from '@codemirror/view'
+import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state'
-import { StreamLanguage, HighlightStyle, syntaxHighlighting } from '@codemirror/language'
+import {
+  StreamLanguage,
+  HighlightStyle,
+  syntaxHighlighting,
+  indentOnInput,
+  bracketMatching,
+} from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 
 const props = withDefaults(
@@ -237,7 +254,15 @@ onMounted(() => {
     doc: props.modelValue,
     extensions: [
       EditorView.contentAttributes.of({ 'aria-label': 'Caddyfile 配置编辑器' }),
-      basicSetup,
+      lineNumbers(),
+      highlightActiveLineGutter(),
+      highlightSpecialChars(),
+      history(),
+      drawSelection(),
+      dropCursor(),
+      indentOnInput(),
+      bracketMatching(),
+      highlightActiveLine(),
       caddyLanguage,
       syntaxHighlighting(caddyHighlight),
       editorTheme,
@@ -252,6 +277,9 @@ onMounted(() => {
             return true
           },
         },
+        indentWithTab,
+        ...defaultKeymap,
+        ...historyKeymap,
       ]),
       EditorView.updateListener.of((update) => {
         if (update.docChanged && !syncingFromProp) {

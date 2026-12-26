@@ -280,10 +280,6 @@ func NewRouter(deps RouterDeps) http.Handler {
 	spaHandler := newSPAHandler(webFS)
 
 	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
-		if isAPIPath(r.URL.Path) {
-			Fail(w, http.StatusMethodNotAllowed, CodeBadRequest, "Method not allowed", nil)
-			return
-		}
 		Fail(w, http.StatusMethodNotAllowed, CodeBadRequest, "Method not allowed", nil)
 	})
 

@@ -132,6 +132,43 @@ async function prepare(c: CertificateDTO | null) {
   } finally { preparing.value = false }
 }
 
+const filterCounts = computed(() => {
+  const counts = {
+    due: 0,
+    review: 0,
+    retry: 0,
+    stale: 0,
+    sync: 0,
+  }
+  for (const c of certs.value) {
+    if (c.due_next) counts.due++
+    if (c.needs_review) counts.review++
+    if (c.next_retry_at && c.auto_renew) counts.retry++
+    if (c.deployment_stale) counts.stale++
+    if (c.deployment_total !== c.deployment_success) counts.sync++
+  }
+  return counts
+})
+
+const visibleFilters = computed(() => {
+  const core = [
+    { id: 'all', label: '全部', count: certs.value.length },
+    { id: 'valid', label: '有效', count: certs.value.filter((c) => c.status === 'valid').length },
+    { id: 'expiring', label: '临期', count: certs.value.filter((c) => c.status === 'expiring').length },
+    { id: 'issue', label: '异常/过期', count: certs.value.filter((c) => c.status === 'error' || c.status === 'expired').length },
+    { id: 'pending', label: '待签发', count: certs.value.filter((c) => c.status === 'pending').length },
+    { id: 'issuing', label: '签发中', count: certs.value.filter((c) => c.status === 'issuing').length },
+  ]
+  const extra = [
+    { id: 'due', label: '下次下单', count: filterCounts.value.due },
+    { id: 'review', label: '待核对', count: filterCounts.value.review },
+    { id: 'retry', label: '等待重试', count: filterCounts.value.retry },
+    { id: 'stale', label: '指纹偏差', count: filterCounts.value.stale },
+    { id: 'sync', label: '未全部验证', count: filterCounts.value.sync },
+  ].filter((f) => f.count > 0 || statusFilter.value === f.id)
+  return [...core, ...extra]
+})
+
 const filteredCerts = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return certs.value.filter((c) => {
@@ -316,18 +353,10 @@ watch([certModalOpen, () => certForm.dns_credential_id, requestNames], ([open, i
   zonePreviewTimer = window.setTimeout(preview, zoneCache?.id === id ? 0 : 500)
 })
 
-async function submitCert(issueNow = false) {
-  if (certSaving.value) return
-  const { names: [domain, ...sans], zone, invalid } = requestNames.value
-  if (invalid) return showToast('warning', invalid)
-  if (!certForm.ca_account_id || !certForm.dns_credential_id) return showToast('warning', '请先选择 CA 账户与 DNS 凭据')
+async function doSaveCert(issueNow: boolean) {
+  const { names: [domain, ...sans], zone } = requestNames.value
   const days = threshold.value
-  if (!Number.isInteger(days) || days < 1 || days > 365) {
-    certAdvancedOpen.value = true
-    return showToast('warning', '续期提前天数须为 1 至 365 的整数')
-  }
   const prior = editingCert.value
-  if (prior && domain !== prior.domain && !confirm(`将把 ${prior.domain} 改为 ${domain}，重置签发状态并清理旧的内部证书文件。现有部署路径会保留，${prior.deployment_total} 个启用目标可能在下次签发后被覆盖。确认修改吗？`)) return
   const input = {
     name: certForm.name.trim() || domain, domain, sans,
     ca_account_id: certForm.ca_account_id, dns_credential_id: certForm.dns_credential_id,
@@ -347,6 +376,29 @@ async function submitCert(issueNow = false) {
   } catch (err) {
     showToast('error', err instanceof Error ? err.message : '保存证书失败')
   } finally { certSaving.value = false }
+}
+
+async function submitCert(issueNow = false) {
+  if (certSaving.value) return
+  const { names: [domain], invalid } = requestNames.value
+  if (invalid) return showToast('warning', invalid)
+  if (!certForm.ca_account_id || !certForm.dns_credential_id) return showToast('warning', '请先选择 CA 账户与 DNS 凭据')
+  const days = threshold.value
+  if (!Number.isInteger(days) || days < 1 || days > 365) {
+    certAdvancedOpen.value = true
+    return showToast('warning', '续期提前天数须为 1 至 365 的整数')
+  }
+  const prior = editingCert.value
+  if (prior && domain !== prior.domain) {
+    confirmTitle.value = '修改主域名'
+    confirmMessage.value = `将把 ${prior.domain} 改为 ${domain}，重置签发状态并清理旧证书文件。${prior.deployment_total} 个启用部署目标可能在下次签发后被覆盖，确认修改吗？`
+    confirmText.value = '确认修改'
+    confirmDanger.value = true
+    pendingDeleteFn = () => doSaveCert(issueNow)
+    confirmOpen.value = true
+    return
+  }
+  await doSaveCert(issueNow)
 }
 
 // ============================================================================
@@ -454,15 +506,18 @@ async function handleCopyPrivkey() {
   }
 }
 
-async function handleDownloadBundle() {
-  if (!selectedCert.value) return
-  try {
-    if (!confirm(`导出的 ZIP 包含 ${selectedCert.value.domain} 的证书链与未加密私钥，请仅保存到受信任的位置。确认下载吗？`)) return
-    await downloadCertificateBundle(selectedCert.value.id)
+function handleDownloadBundle() {
+  const target = selectedCert.value
+  if (!target) return
+  confirmTitle.value = '下载证书包 (ZIP)'
+  confirmMessage.value = `ZIP 包内含 ${target.domain} 的证书链与未加密私钥，请保存到受信任位置。确认下载吗？`
+  confirmText.value = '确认下载'
+  confirmDanger.value = false
+  pendingDeleteFn = async () => {
+    await downloadCertificateBundle(target.id)
     showToast('success', '证书包 ZIP 下载已开始')
-  } catch (err) {
-    showToast('error', err instanceof Error ? err.message : '下载证书包失败')
   }
+  confirmOpen.value = true
 }
 
 // --- Tab 2: Issuance Jobs + SSE + Polling Fallback ---
@@ -729,12 +784,16 @@ const logTarget = ref<DeploymentDTO | null>(null)
 const confirmOpen = ref(false)
 const confirmTitle = ref('')
 const confirmMessage = ref('')
+const confirmText = ref('确认删除')
+const confirmDanger = ref(true)
 const confirmLoading = ref(false)
 let pendingDeleteFn: (() => Promise<void>) | null = null
 
 function requestDeleteCert(c: CertificateDTO) {
   confirmTitle.value = '删除证书'
   confirmMessage.value = `确定要删除证书「${c.domain}」吗？\n删除后将同步清理磁盘证书文件及关联的部署目标与任务日志。`
+  confirmText.value = '确认删除'
+  confirmDanger.value = true
   pendingDeleteFn = async () => {
     await deleteCertificate(c.id)
     if (selectedCert.value?.id === c.id) {
@@ -749,6 +808,8 @@ function requestDeleteCert(c: CertificateDTO) {
 function requestDeleteDeployment(d: DeploymentDTO) {
   confirmTitle.value = '删除部署目标'
   confirmMessage.value = `确定要移除部署目标「${d.name}」吗？`
+  confirmText.value = '确认删除'
+  confirmDanger.value = true
   pendingDeleteFn = async () => {
     await deleteDeployment(d.id)
     showToast('success', '部署目标已删除')
@@ -798,13 +859,8 @@ onUnmounted(() => {
 <template>
   <div class="space-y-6">
     <!-- Header -->
-    <div class="flex flex-wrap items-center justify-between gap-4">
-      <div>
-        <h1 class="text-2xl font-bold tracking-tight text-slate-900">证书管理</h1>
-        <p class="mt-1 text-sm text-slate-500">
-          管理 ACME 证书、续期计划与主机部署
-        </p>
-      </div>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <h1 class="text-2xl font-bold tracking-tight text-slate-900">证书管理</h1>
       <div class="flex items-center gap-2.5">
         <button
           type="button"
@@ -839,22 +895,10 @@ onUnmounted(() => {
 
       <div class="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 text-xs font-medium">
         <button
-          v-for="f in [
-            { id: 'all', label: '全部' },
-            { id: 'valid', label: '有效' },
-            { id: 'expiring', label: '临期' },
-            { id: 'issue', label: '异常/过期' },
-            { id: 'issuing', label: '签发中' },
-            { id: 'pending', label: '待签发' },
-            { id: 'due', label: '下次下单' },
-            { id: 'review', label: '待核对' },
-            { id: 'retry', label: '等待重试' },
-            { id: 'stale', label: '指纹偏差' },
-            { id: 'sync', label: '未全部验证' },
-          ]"
+          v-for="f in visibleFilters"
           :key="f.id"
           type="button"
-          class="rounded-md px-2.5 py-1 transition"
+          class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition"
           :class="
             statusFilter === f.id
               ? 'bg-white text-slate-900 shadow-sm'
@@ -862,7 +906,8 @@ onUnmounted(() => {
           "
           :aria-pressed="statusFilter === f.id" @click="statusFilter = f.id"
         >
-          {{ f.label }}
+          <span>{{ f.label }}</span>
+          <span v-if="f.count > 0 || f.id === 'all'" class="text-[11px] text-slate-400 tabular-nums">{{ f.count }}</span>
         </button>
       </div>
     </div>
@@ -895,18 +940,21 @@ onUnmounted(() => {
             <p :class="{ 'font-semibold text-amber-800': c.due_next || c.needs_review }">{{ inspection(c) }} · 提前 {{ c.renew_before_days }} 天</p>
             <p class="mt-0.5">下次巡检 {{ formatDateTime(c.next_inspection) }}</p>
           </div>
-          <div class="flex flex-wrap items-start gap-2 text-sm">
-            <button type="button" class="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white" @click="openDrawer(c)">详情</button>
-            <button type="button" class="rounded-lg border px-4 py-2" @click="openDrawer(c,'deployments')">部署</button>
-            <details class="min-w-0 flex-1 text-sm">
-              <summary class="cursor-pointer rounded-lg border py-2 text-center">更多</summary>
-              <div class="flex flex-col gap-1 py-1">
-                <button type="button" class="p-2 text-indigo-700" @click="openDrawer(c,'jobs')">签发记录</button>
-                <button type="button" class="p-2" :aria-busy="preparing" @click="prepare(c)">编辑</button>
-                <button type="button" class="p-2" :disabled="!!issuingCertId || c.status === 'issuing'" @click="handleIssueCert(c)">{{ c.status === 'pending' ? '签发' : '续期' }}</button>
-                <button type="button" class="p-2 text-rose-700" @click="requestDeleteCert(c)">删除</button>
-              </div>
-            </details>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <button type="button" class="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white" @click="openDrawer(c)">详情</button>
+            <button type="button" class="rounded-lg border border-slate-200 px-3 py-1.5 font-medium text-slate-700" @click="openDrawer(c,'deployments')">部署</button>
+            <button type="button" class="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 font-medium text-indigo-700 disabled:opacity-50" :disabled="!!issuingCertId || c.status === 'issuing'" @click="handleIssueCert(c)">{{ c.status === 'pending' ? '签发' : '续期' }}</button>
+            <div class="ml-auto flex items-center gap-1.5">
+              <button type="button" aria-label="签发记录" title="签发记录" class="rounded-lg border border-slate-200 p-1.5 text-slate-600" @click="openDrawer(c,'jobs')">
+                <Terminal class="h-3.5 w-3.5" />
+              </button>
+              <button type="button" aria-label="编辑证书配置" title="编辑" class="rounded-lg border border-slate-200 p-1.5 text-slate-600" :aria-busy="preparing" @click="prepare(c)">
+                <Edit3 class="h-3.5 w-3.5" />
+              </button>
+              <button type="button" aria-label="删除证书" title="删除" class="rounded-lg border border-rose-200 p-1.5 text-rose-600" @click="requestDeleteCert(c)">
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </article>
       </div>
@@ -1036,7 +1084,7 @@ onUnmounted(() => {
     <ModalDialog
       :open="certModalOpen"
       :title="editingCert ? '编辑证书配置' : '新建证书'"
-      :subtitle="editingCert ? '修改主域名后将自动清理旧证书文件并重置签发状态' : '填写主域名并选择 CA 与 DNS 凭据，支持一键包含泛域名并立即签发'"
+      :subtitle="editingCert ? '修改主域名将重置签发状态' : ''"
       max-width="xl"
       @close="!certSaving && (certModalOpen = false)"
     >
@@ -1189,7 +1237,7 @@ onUnmounted(() => {
             <ChevronDown v-else class="h-4 w-4 text-slate-400" />
           </button>
           <div v-if="certAdvancedOpen" class="space-y-3 border-t border-slate-200 p-4">
-            <div class="grid gap-4 sm:grid-cols-3">
+            <div class="grid gap-4 sm:grid-cols-2">
               <div>
                 <label for="cert-keytype" class="mb-1 block text-xs font-medium text-slate-700">密钥算法</label>
                 <select
@@ -1322,14 +1370,16 @@ onUnmounted(() => {
                 {{ selectedCert.auto_renew ? '自动续期已开启' : '仅手动续期' }}
               </span>
             </div>
-            <div class="mt-3 space-y-1 text-xs text-slate-700">
-              <p>下次巡检 {{ formatDateTime(selectedCert.next_inspection) }} · <strong>{{ inspection(selectedCert) }}</strong></p>
-              <p v-if="selectedCert.auto_renew && selectedCert.renew_at">进入续期窗口 {{ formatDateTime(selectedCert.renew_at) }}</p>
-              <p v-if="lifetime(selectedCert)">实际有效期约 {{ lifetime(selectedCert) }} 天 · 提前比例 {{ Math.round(100 * selectedCert.renew_before_days / lifetime(selectedCert)) }}%</p>
-              <p v-if="selectedCert.expected_order_at">按当前计划预计下单 {{ formatDateTime(selectedCert.expected_order_at) }}</p>
+            <dl class="mt-3 grid gap-2 text-xs text-slate-700 sm:grid-cols-2">
+              <div><dt class="text-slate-400">下次巡检</dt><dd class="mt-0.5">{{ formatDateTime(selectedCert.next_inspection) }} · <strong>{{ inspection(selectedCert) }}</strong></dd></div>
+              <div v-if="selectedCert.auto_renew && selectedCert.renew_at"><dt class="text-slate-400">进入续期窗口</dt><dd class="mt-0.5 tabular-nums">{{ formatDateTime(selectedCert.renew_at) }}</dd></div>
+              <div v-if="lifetime(selectedCert)"><dt class="text-slate-400">有效期 / 提前比例</dt><dd class="mt-0.5 tabular-nums">约 {{ lifetime(selectedCert) }} 天 · {{ Math.round(100 * selectedCert.renew_before_days / lifetime(selectedCert)) }}%</dd></div>
+              <div v-if="selectedCert.expected_order_at"><dt class="text-slate-400">预计下单</dt><dd class="mt-0.5 tabular-nums">{{ formatDateTime(selectedCert.expected_order_at) }}</dd></div>
+            </dl>
+            <div class="mt-2 space-y-1 text-xs text-slate-700">
               <RenewalWindow v-if="selectedCert.fingerprint_sha256 && !selectedCert.needs_review"
                 :key="selectedCert.id + selectedCert.fingerprint_sha256" :id="selectedCert.id" :fingerprint="selectedCert.fingerprint_sha256" />
-              <p v-if="selectedCert.needs_review" class="font-medium text-amber-800">任务曾中断，自动下单已暂停。请核对签发日志和证书指纹，确认需要后手动签发。</p>
+              <p v-if="selectedCert.needs_review" class="font-medium text-amber-800">任务曾中断，自动下单已暂停。请核对签发日志和证书指纹后手动签发。</p>
             </div>
             <div class="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-200">
               <div
@@ -1472,19 +1522,22 @@ onUnmounted(() => {
               <span
                 class="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
                 :class="{
+                  'bg-indigo-50 text-indigo-700': streamMode === 'loading',
                   'bg-emerald-50 text-emerald-700': streamMode === 'sse',
                   'bg-amber-50 text-amber-700': streamMode === 'polling',
                   'bg-slate-100 text-slate-600': streamMode === 'done' || streamMode === 'idle',
                 }"
               >
                 {{
-                  streamMode === 'sse'
-                    ? 'SSE 实时推送'
-                    : streamMode === 'polling'
-                      ? '轮询降级同步中'
-                      : streamMode === 'done'
-                        ? '任务已结束'
-                        : '暂无任务'
+                  streamMode === 'loading'
+                    ? '加载中…'
+                    : streamMode === 'sse'
+                      ? 'SSE 实时推送'
+                      : streamMode === 'polling'
+                        ? '轮询降级同步中'
+                        : streamMode === 'done'
+                          ? '任务已结束'
+                          : '暂无任务'
                 }}
               </span>
             </div>
@@ -1580,8 +1633,8 @@ onUnmounted(() => {
               :key="d.id"
               class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm"
             >
-              <div class="flex flex-wrap items-start justify-between gap-3">
-                <div>
+              <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="text-sm font-semibold text-slate-900">{{ d.name }}</span>
                     <DeploymentState :target="d" @recovered="refreshDeployment(d.certificate_id)" />
@@ -1592,7 +1645,7 @@ onUnmounted(() => {
                       已暂停
                     </span>
                   </div>
-                  <div class="mt-1 text-xs text-slate-500">
+                  <div class="mt-1 break-words text-xs text-slate-500">
                     目标主机: <span class="font-medium text-slate-700">{{ d.host_name || `Host #${d.host_id}` }}</span>
                     <span class="mx-1.5">·</span>
                     重载方式: <span class="font-mono">{{ d.reload_mode }}</span>
@@ -1670,7 +1723,6 @@ onUnmounted(() => {
     <ModalDialog
       :open="deployModalOpen"
       :title="editingDeploy ? '编辑部署目标' : '添加部署目标'"
-      subtitle="选择主机后自动推导证书目录与 Caddy --force 热重载命令"
       max-width="2xl"
       @close="!deploySaving && (deployModalOpen = false)"
     >
@@ -1889,13 +1941,13 @@ onUnmounted(() => {
       @cancel="privkeyConfirmOpen = false"
     />
 
-    <!-- Delete Confirmation -->
+    <!-- Generic / Delete Confirmation -->
     <ConfirmDialog
       :open="confirmOpen"
       :title="confirmTitle"
       :message="confirmMessage"
-      confirm-text="确认删除"
-      danger
+      :confirm-text="confirmText"
+      :danger="confirmDanger"
       :loading="confirmLoading"
       @confirm="runConfirmDelete"
       @cancel="confirmOpen = false"

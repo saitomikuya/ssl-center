@@ -713,12 +713,40 @@ async function handleResetFingerprint() {
 const deleteConfirmOpen = ref(false)
 const deleteLoading = ref(false)
 
+const actionConfirmOpen = ref(false)
+const actionConfirmTitle = ref('')
+const actionConfirmMessage = ref('')
+const actionConfirmText = ref('确认')
+const actionConfirmDanger = ref(false)
+let pendingActionCallback: (() => void) | null = null
+
+function openActionConfirm(
+  title: string,
+  message: string,
+  confirmText: string,
+  danger: boolean,
+  cb: () => void,
+) {
+  actionConfirmTitle.value = title
+  actionConfirmMessage.value = message
+  actionConfirmText.value = confirmText
+  actionConfirmDanger.value = danger
+  pendingActionCallback = cb
+  actionConfirmOpen.value = true
+}
+
+function runActionConfirm() {
+  const cb = pendingActionCallback
+  actionConfirmOpen.value = false
+  pendingActionCallback = null
+  cb?.()
+}
+
 async function confirmDeleteHost() {
   if (!selectedHost.value) return
   deleteLoading.value = true
   try {
     const key = workspaceKey(selectedHost.value)
-    if (caddyDrafts.has(key) && !confirm('删除主机会清除该主机未发布的草稿，确认继续吗？')) return
     await deleteHost(selectedHost.value.id)
     caddyDrafts.delete(key)
     mobileDetail.value = false
@@ -863,9 +891,21 @@ const caddyEditorRef = ref<InstanceType<typeof CaddyEditor> | null>(null)
 const caddyLoading = ref(false)
 const { caddyLoadedOnce, caddyContent, expectedSHA256, caddyHostPath, workspace, draft, isCaddyDirty,
   resetWorking, setBaseline, discardDraft, restoreDraft } = useCaddyDraft(selectedHost)
+const CADDY_WRAP_KEY = 'ssl_center_caddy_wrap'
+function initialCaddyWrap() {
+  const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(CADDY_WRAP_KEY) : null
+  if (saved === 'true') return true
+  if (saved === 'false') return false
+  return typeof window !== 'undefined' ? window.innerWidth < 1024 : false
+}
+
 const caddyMountType = ref('')
 const caddySummary = ref('')
-const caddyLineWrap = ref(false)
+const caddyLineWrap = ref(initialCaddyWrap())
+const helperPanelOpen = ref(false)
+watch(caddyLineWrap, (val) => {
+  try { localStorage.setItem(CADDY_WRAP_KEY, String(val)) } catch { /* ignore */ }
+})
 const caddyErrorLine = ref<number | null>(null)
 const caddyFeedback = ref<{ ok: boolean; title: string; output: string } | null>(null)
 const caddyLoadError = ref('')
@@ -985,20 +1025,41 @@ function recoverDraft() {
 }
 
 function forgetDraft() {
-  if (!confirm('确认丢弃本标签页中这份未发布的草稿吗？')) return
-  discardDraft()
-  draftPrompt.value = false
+  openActionConfirm(
+    '丢弃未发布草稿',
+    '确认丢弃本标签页中这份未发布的草稿吗？',
+    '确认丢弃',
+    true,
+    () => {
+      discardDraft()
+      draftPrompt.value = false
+    },
+  )
 }
 
-function initStarterCaddyfile() {
-  if (editorBusy.value || (draft.value && !confirm('使用模板会替换未发布草稿，确定继续吗？'))) return
+function applyStarterCaddyfile() {
   const firstDep = hostDeployments.value[0]
   const sampleDomain = firstDep?.cert_domain ? (firstDep.cert_domain.startsWith('*.') ? firstDep.cert_domain.slice(2) : firstDep.cert_domain) : 'example.com'
   const tlsLine = firstDep ? `\t${buildTlsSnippet(firstDep)}\n` : ''
   caddyContent.value = `# SSL Center 初始化模板\n${sampleDomain} {\n${tlsLine}\treverse_proxy 127.0.0.1:8080\n}\n`
   setBaseline('', '', selectedHost.value?.caddy_host_caddyfile || '/opt/caddy/Caddyfile', true)
   caddyLoadError.value = ''
-  showToast('info', '已填入最小 Caddyfile 模板，修改后点击「保存并重载」即可创建线上配置')
+  showToast('info', '已填入最小模板，点击「保存并重载」即可创建线上配置')
+}
+
+function initStarterCaddyfile() {
+  if (editorBusy.value) return
+  if (draft.value) {
+    openActionConfirm(
+      '使用最小模板',
+      '使用模板会替换当前未发布的草稿，确定继续吗？',
+      '确认替换',
+      true,
+      applyStarterCaddyfile,
+    )
+    return
+  }
+  applyStarterCaddyfile()
 }
 
 function parentDir(filePath: string): string {
@@ -1168,12 +1229,21 @@ async function handlePublish(reviewed = false) {
 }
 
 function applyRemoteVersionFromConflict() {
-  if (!conflictDetails.value || publishing.value || !confirm('确认丢弃当前草稿，加载刚才对比的线上版本吗？')) return
-  discardDraft()
-  setBaseline(conflictDetails.value.remote_content, conflictDetails.value.remote_sha256, caddyHostPath.value)
-  needsRefresh.value = false
-  conflictModalOpen.value = false
-  showToast('info', '已刷新加载线上最新版本')
+  const details = conflictDetails.value
+  if (!details || publishing.value) return
+  openActionConfirm(
+    '加载线上版本',
+    '确认丢弃当前草稿并加载刚才对比的线上版本吗？',
+    '确认丢弃并加载',
+    true,
+    () => {
+      discardDraft()
+      setBaseline(details.remote_content, details.remote_sha256, caddyHostPath.value)
+      needsRefresh.value = false
+      conflictModalOpen.value = false
+      showToast('info', '已刷新加载线上最新版本')
+    },
+  )
 }
 
 async function handleReloadOnly() {
@@ -1392,13 +1462,8 @@ onUnmounted(() => {
 <template>
   <div class="space-y-6">
     <!-- Header -->
-    <div class="flex flex-wrap items-center justify-between gap-4">
-      <div>
-        <h1 class="text-2xl font-bold tracking-tight text-slate-900">主机与 Caddy</h1>
-        <p class="mt-1 text-sm text-slate-500">
-          管理受控主机、证书部署与 Caddy 配置
-        </p>
-      </div>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <h1 class="text-2xl font-bold tracking-tight text-slate-900">主机与 Caddy</h1>
       <div class="flex items-center gap-2.5">
         <button
           type="button"
@@ -1428,8 +1493,13 @@ onUnmounted(() => {
 
     <!-- Layout: Host Cards Selector + 3-Tab Workbench -->
     <div class="grid gap-6 lg:grid-cols-12">
-      <!-- Left Column: Host List Cards -->
-      <div class="min-w-0 space-y-3 lg:col-span-4 xl:col-span-3" :class="{ 'hidden lg:block': mobileDetail && selectedHost }">
+      <!-- Left Column: Host List Cards (collapsed on desktop when editing Caddyfile) -->
+      <div
+        class="min-w-0 space-y-3 lg:col-span-4 xl:col-span-3"
+        :class="activeTab === 'caddy'
+          ? (mobileDetail && selectedHost ? 'hidden' : 'lg:hidden')
+          : (mobileDetail && selectedHost ? 'hidden lg:block' : '')"
+      >
         <div
           v-if="hostsLoading && hosts.length === 0"
           class="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500"
@@ -1477,8 +1547,41 @@ onUnmounted(() => {
       </div>
 
       <!-- Right Column: 3-Tab Host & Caddy Workbench -->
-      <div class="min-w-0 lg:col-span-8 xl:col-span-9" :class="{ 'hidden lg:block': !mobileDetail || !selectedHost }">
+      <div
+        class="min-w-0"
+        :class="activeTab === 'caddy'
+          ? (mobileDetail && selectedHost ? 'lg:col-span-12' : 'hidden lg:block lg:col-span-12')
+          : (mobileDetail && selectedHost ? 'lg:col-span-8 xl:col-span-9' : 'hidden lg:block lg:col-span-8 xl:col-span-9')"
+      >
         <button type="button" class="mb-3 rounded-lg border bg-white px-3 py-2 text-sm text-indigo-700 lg:hidden" @click="backToList">← 返回主机列表</button>
+
+        <!-- Compact horizontal host switcher bar when Caddyfile tab spans full width -->
+        <div
+          v-if="activeTab === 'caddy' && hosts.length > 0"
+          class="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 shadow-sm"
+        >
+          <span class="mr-1 text-xs font-medium text-slate-500">切换主机:</span>
+          <button
+            v-for="h in hosts"
+            :key="h.id"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition"
+            :class="
+              selectedHostId === h.id
+                ? 'border-indigo-500 bg-indigo-50 text-indigo-700 ring-1 ring-indigo-500/20'
+                : 'border-slate-200 bg-slate-50/60 text-slate-700 hover:border-slate-300 hover:bg-white'
+            "
+            @click="selectHost(h)"
+          >
+            <span
+              class="h-1.5 w-1.5 rounded-full"
+              :class="recent(h) ? (h.last_check_ok ? 'bg-emerald-500' : 'bg-rose-500') : 'bg-slate-400'"
+            />
+            <span>{{ h.name }}</span>
+            <span v-if="caddyDrafts.has(workspaceKey(h))" class="rounded bg-amber-100 px-1 text-[10px] text-amber-900">草稿</span>
+          </button>
+        </div>
+
         <div
           v-if="!selectedHost"
           class="rounded-xl border border-dashed border-slate-300 bg-white p-12 text-center text-sm text-slate-500"
@@ -1489,7 +1592,7 @@ onUnmounted(() => {
         <div v-else class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           <!-- Workbench Header + Tabs -->
           <div class="border-b border-slate-200 px-4 pt-5 sm:px-6">
-            <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <h2 class="truncate text-lg font-bold text-slate-900">{{ selectedHost.name }}</h2>
@@ -1587,8 +1690,8 @@ onUnmounted(() => {
           </div>
 
           <!-- Tab 1: Host Info & SSH Test -->
-          <div v-if="activeTab === 'info'" class="space-y-6 p-4 sm:p-6">
-            <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+          <div v-if="activeTab === 'info'" class="space-y-5 p-4 sm:p-6">
+            <div class="flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between">
               <div class="min-w-0 flex-1">
                 <div class="text-sm font-semibold text-slate-900">连通性与 Docker 环境检测</div>
                 <div class="mt-0.5 break-words text-xs text-slate-500">
@@ -1656,12 +1759,12 @@ onUnmounted(() => {
             <!-- Caddy Diagnostic & Remediation Guidance Card -->
             <div
               v-if="activeDiagnosticGuide"
-              class="space-y-3 rounded-xl border border-amber-200 bg-amber-50/80 p-4 text-xs text-amber-950"
+              class="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50/80 p-4 text-xs text-amber-950"
             >
-              <div class="flex flex-wrap items-start justify-between gap-2">
-                <div class="flex items-start gap-2.5">
+              <div class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                <div class="flex min-w-0 items-start gap-2.5">
                   <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                  <div>
+                  <div class="min-w-0">
                     <div class="font-semibold text-amber-950">{{ activeDiagnosticGuide.title }}</div>
                     <p class="mt-0.5 leading-relaxed text-amber-900/90">{{ activeDiagnosticGuide.summary }}</p>
                   </div>
@@ -1669,31 +1772,36 @@ onUnmounted(() => {
                 <button
                   type="button"
                   :disabled="disablingCaddy"
-                  class="shrink-0 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                  class="shrink-0 self-start rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
                   @click="handleDisableCaddyForHost"
                 >
-                  {{ disablingCaddy ? '处理中...' : '暂不管理 Caddy（仅推送证书）' }}
+                  {{ disablingCaddy ? '处理中...' : '关闭 Caddy 管理' }}
                 </button>
               </div>
 
-              <ul v-if="activeDiagnosticGuide.steps.length > 0" class="list-disc space-y-1 pl-5 text-amber-900">
-                <li v-for="(step, idx) in activeDiagnosticGuide.steps" :key="idx">{{ step }}</li>
-              </ul>
+              <details v-if="activeDiagnosticGuide.steps.length > 0 || activeDiagnosticGuide.commands.length > 0" class="rounded-lg border border-amber-200/80 bg-white/60 px-3 py-2">
+                <summary class="cursor-pointer font-medium text-amber-900">查看排查步骤与命令</summary>
+                <div class="mt-2.5 space-y-2.5">
+                  <ul v-if="activeDiagnosticGuide.steps.length > 0" class="list-disc space-y-1 pl-5 text-amber-900">
+                    <li v-for="(step, idx) in activeDiagnosticGuide.steps" :key="idx">{{ step }}</li>
+                  </ul>
 
-              <div v-for="cmd in activeDiagnosticGuide.commands" :key="cmd.label" class="space-y-1">
-                <div class="flex items-center justify-between text-[11px] font-medium text-amber-900">
-                  <span>{{ cmd.label }}</span>
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-amber-300 hover:bg-indigo-50"
-                    @click="copyCommand(cmd.label, cmd.code)"
-                  >
-                    <Copy class="h-3 w-3" />
-                    复制命令
-                  </button>
+                  <div v-for="cmd in activeDiagnosticGuide.commands" :key="cmd.label" class="space-y-1">
+                    <div class="flex items-center justify-between gap-2 text-[11px] font-medium text-amber-900">
+                      <span class="min-w-0 truncate">{{ cmd.label }}</span>
+                      <button
+                        type="button"
+                        class="inline-flex shrink-0 items-center gap-1 rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-700 ring-1 ring-amber-300 hover:bg-indigo-50"
+                        @click="copyCommand(cmd.label, cmd.code)"
+                      >
+                        <Copy class="h-3 w-3" />
+                        复制命令
+                      </button>
+                    </div>
+                    <pre class="overflow-x-auto rounded-lg bg-slate-900 p-2.5 font-mono text-[11px] text-slate-100">{{ cmd.code }}</pre>
+                  </div>
                 </div>
-                <pre class="overflow-x-auto rounded-lg bg-slate-900 p-2.5 font-mono text-[11px] text-slate-100">{{ cmd.code }}</pre>
-              </div>
+              </details>
             </div>
 
             <!-- Auto-Discovered Containers & Caddy Mounts -->
@@ -1744,9 +1852,9 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div class="grid gap-4 sm:grid-cols-2">
-              <!-- SSH & Host Key Card -->
-              <div class="rounded-xl border border-slate-200 p-4">
+            <div class="grid gap-4" :class="selectedHost.is_local ? 'grid-cols-1' : 'sm:grid-cols-2'">
+              <!-- SSH & Host Key Card (hidden for built-in Local host) -->
+              <div v-if="!selectedHost.is_local" class="rounded-xl border border-slate-200 p-4">
                 <div class="mb-3 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-500">
                   <KeyRound class="h-4 w-4 text-slate-400" />
                   连接与 SSH Host Key
@@ -1756,25 +1864,23 @@ onUnmounted(() => {
                     <dt class="text-slate-400">模式</dt>
                     <dd class="font-mono font-medium">{{ selectedHost.mode }}</dd>
                   </div>
-                  <template v-if="!selectedHost.is_local">
-                    <div class="flex justify-between">
-                      <dt class="text-slate-400">认证方式</dt>
-                      <dd class="font-mono">{{ selectedHost.auth_type }}</dd>
-                    </div>
-                    <div class="flex justify-between">
-                      <dt class="text-slate-400">Host Key 策略</dt>
-                      <dd class="font-mono uppercase">{{ selectedHost.host_key_policy }}</dd>
-                    </div>
-                    <div>
-                      <dt class="text-slate-400">已锁定公钥指纹</dt>
-                      <dd class="mt-1 rounded bg-slate-50 p-2 font-mono text-[11px] text-slate-700 break-all">
-                        {{ selectedHost.host_key_fingerprint || '尚未锁定（首次连接 TOFU 自动记录）' }}
-                      </dd>
-                    </div>
-                  </template>
+                  <div class="flex justify-between">
+                    <dt class="text-slate-400">认证方式</dt>
+                    <dd class="font-mono">{{ selectedHost.auth_type }}</dd>
+                  </div>
+                  <div class="flex justify-between">
+                    <dt class="text-slate-400">Host Key 策略</dt>
+                    <dd class="font-mono uppercase">{{ selectedHost.host_key_policy }}</dd>
+                  </div>
+                  <div>
+                    <dt class="text-slate-400">已锁定公钥指纹</dt>
+                    <dd class="mt-1 rounded bg-slate-50 p-2 font-mono text-[11px] text-slate-700 break-all">
+                      {{ selectedHost.host_key_fingerprint || '尚未锁定（首次连接 TOFU 自动记录）' }}
+                    </dd>
+                  </div>
                 </dl>
 
-                <div v-if="!selectedHost.is_local" class="mt-3 flex justify-end">
+                <div class="mt-3 flex justify-end">
                   <button
                     type="button"
                     :disabled="resettingFP || !selectedHost.host_key_fingerprint"
@@ -1833,17 +1939,17 @@ onUnmounted(() => {
             <!-- Danger Zone (hidden for protected Local host) -->
             <div
               v-if="!selectedHost.is_local"
-              class="flex items-center justify-between rounded-xl border border-rose-100 bg-rose-50/40 p-4"
+              class="flex flex-col gap-3 rounded-xl border border-rose-100 bg-rose-50/40 p-4 sm:flex-row sm:items-center sm:justify-between"
             >
               <div>
                 <div class="text-xs font-semibold text-rose-900">删除主机</div>
                 <div class="text-xs text-rose-700/80">
-                  删除前需先移除该主机关联的所有证书部署目标
+                  需先移除该主机关联的所有证书部署目标
                 </div>
               </div>
               <button
                 type="button"
-                class="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50"
+                class="inline-flex shrink-0 self-start items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 sm:self-auto"
                 @click="deleteConfirmOpen = true"
               >
                 <Trash2 class="h-3.5 w-3.5" />
@@ -1854,13 +1960,13 @@ onUnmounted(() => {
 
           <!-- Tab 2: Deployed Certificates -->
           <div v-else-if="activeTab === 'deployments'" class="space-y-4 p-4 sm:p-6">
-            <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
               <p class="text-xs text-slate-500">
-                以下证书会在签发或续期成功后自动推送到此主机并执行重载校验
+                续期成功后自动推送至此主机
               </p>
               <button
                 type="button"
-                class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                class="inline-flex shrink-0 self-start items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 sm:self-auto"
                 @click="openBindCertModal"
               >
                 <Plus class="h-3.5 w-3.5" />
@@ -1875,7 +1981,7 @@ onUnmounted(() => {
               v-else-if="hostDeployments.length === 0"
               class="rounded-xl border border-dashed border-slate-300 p-10 text-center text-xs text-slate-500"
             >
-              暂无证书绑定到该主机，点击右上角「绑定证书到此主机」即可快速关联。
+              暂无证书绑定到该主机
             </div>
             <div v-else class="space-y-3">
               <div
@@ -1883,14 +1989,14 @@ onUnmounted(() => {
                 :key="d.id"
                 class="rounded-xl border border-slate-200 p-4"
               >
-                <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-2">
-                      <span class="text-sm font-semibold text-slate-900">{{ d.cert_domain || `Cert #${d.certificate_id}` }}</span>
+                      <span class="break-all text-sm font-semibold text-slate-900">{{ d.cert_domain || `Cert #${d.certificate_id}` }}</span>
                       <span class="text-xs text-slate-500">({{ d.name }})</span>
                       <DeploymentState :target="d" @recovered="loadHostDeployments(d.host_id, true)" />
                     </div>
-                    <div class="mt-1 break-all font-mono text-[11px] text-slate-500">
+                    <div class="mt-1.5 break-all font-mono text-[11px] text-slate-500">
                       {{ d.fullchain_path }}
                     </div>
                     <div class="mt-1 text-[11px] text-slate-400 tabular-nums">
@@ -1905,7 +2011,7 @@ onUnmounted(() => {
                       {{ d.last_error }}
                     </div>
                   </div>
-                  <div class="flex flex-wrap items-center gap-2">
+                  <div class="flex shrink-0 flex-wrap items-center gap-2">
                     <button
                       v-if="d.sync_state === 'awaiting_verification' && selectedHost.caddy_enabled"
                       type="button"
@@ -2013,6 +2119,15 @@ onUnmounted(() => {
                   >
                     <WrapText class="h-3.5 w-3.5" />
                     自动换行
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition"
+                    :class="helperPanelOpen ? 'border-indigo-300 bg-indigo-50 text-indigo-700' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'"
+                    @click="helperPanelOpen = !helperPanelOpen"
+                  >
+                    <FileCode2 class="h-3.5 w-3.5" />
+                    证书片段 / 生成站点
                   </button>
                 </div>
 
@@ -2122,9 +2237,12 @@ onUnmounted(() => {
                 >{{ caddyFeedback.output }}</pre>
               </div>
 
-              <!-- Editor + Deployed Certs TLS Snippet Picker & Site Block Generator -->
+              <!-- Editor + Collapsible Helper Panel (Preference A: full-width editor by default) -->
               <div class="grid gap-4 xl:grid-cols-12" :inert="draftPrompt || !caddyLoadedOnce || caddyLoading">
-                <div class="relative h-[480px] min-w-0 xl:col-span-8">
+                <div
+                  class="relative h-[58vh] min-h-[380px] max-h-[720px] min-w-0"
+                  :class="helperPanelOpen ? 'xl:col-span-8' : 'xl:col-span-12'"
+                >
                   <div
                     v-if="caddyLoading"
                     class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-lg bg-white/85 backdrop-blur-[1px]"
@@ -2149,7 +2267,10 @@ onUnmounted(() => {
                   </Suspense>
                 </div>
 
-                <div class="flex min-w-0 flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 xl:col-span-4">
+                <div
+                  v-if="helperPanelOpen"
+                  class="flex min-w-0 flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 xl:col-span-4"
+                >
                   <!-- Reverse Proxy Site Generator -->
                   <div class="space-y-2.5 rounded-lg border border-indigo-100 bg-white p-3">
                     <div class="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
@@ -2228,9 +2349,7 @@ onUnmounted(() => {
                           插入 tls
                         </button>
                       </div>
-                      <div class="mt-1.5 rounded bg-slate-50 p-1.5 font-mono text-[10px] text-slate-500 break-all">
-                        {{ buildTlsSnippet(d) }}
-                      </div>
+                      <div class="custom-scrollbar mt-1.5 overflow-x-auto whitespace-pre rounded bg-slate-50 p-1.5 font-mono text-[10px] text-slate-600">{{ buildTlsSnippet(d) }}</div>
                     </div>
                   </div>
                 </div>
@@ -2245,7 +2364,7 @@ onUnmounted(() => {
     <ModalDialog
       :open="hostModalOpen"
       :title="editingHost ? `编辑主机 — ${editingHost.name}` : '新建 SSH 主机'"
-      :subtitle="editingHost ? '编辑时 SSH 密钥/密码留空表示保留原加密值不变' : '填写 SSH 连接信息后可先测试连通性并自动探测 Caddy 路径'"
+      :subtitle="editingHost ? '密钥/密码留空保留原值' : ''"
       max-width="2xl"
       @close="hostModalOpen = false"
     >
@@ -2499,7 +2618,6 @@ onUnmounted(() => {
     <ModalDialog
       :open="conflictModalOpen"
       title="对比线上配置与草稿"
-      subtitle="请先核对差异。发布时将再次校验刚刚读取的路径和版本。"
       max-width="5xl"
       @close="conflictModalOpen = false"
     >
@@ -2730,7 +2848,6 @@ onUnmounted(() => {
     <ModalDialog
       :open="bindCertModalOpen"
       :title="`绑定证书到主机 — ${selectedHost?.name || ''}`"
-      subtitle="选择证书后将自动派生证书写入路径与热重载命令"
       max-width="lg"
       @close="bindCertModalOpen = false"
     >
@@ -2818,11 +2935,22 @@ onUnmounted(() => {
       @cancel="rollbackConfirmOpen = false"
     />
 
+    <!-- Generic Action Confirm -->
+    <ConfirmDialog
+      :open="actionConfirmOpen"
+      :title="actionConfirmTitle"
+      :message="actionConfirmMessage"
+      :confirm-text="actionConfirmText"
+      :danger="actionConfirmDanger"
+      @confirm="runActionConfirm"
+      @cancel="actionConfirmOpen = false; pendingActionCallback = null"
+    />
+
     <!-- Delete Host Confirmation -->
     <ConfirmDialog
       :open="deleteConfirmOpen"
       title="删除主机"
-      :message="`确定要删除主机「${selectedHost?.name || ''}」吗？`"
+      :message="`确定要删除主机「${selectedHost?.name || ''}」吗？${selectedHost && caddyDrafts.has(workspaceKey(selectedHost)) ? '\n该主机未发布的配置草稿也会被一并清除。' : ''}`"
       confirm-text="确认删除"
       danger
       :loading="deleteLoading"

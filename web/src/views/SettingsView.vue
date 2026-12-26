@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   AlertTriangle,
   Bell,
@@ -37,7 +37,29 @@ import { showToast } from '@/stores/toast'
 import { formatDateTime } from '@/utils/format'
 import type { PruneResult, RestoreResult, WebhookDTO, WebhookEventName } from '@/types/api'
 
+const route = useRoute()
 const router = useRouter()
+
+type SettingsTab = 'general' | 'alerts' | 'backup' | 'security'
+function resolveTabFromRoute(): SettingsTab {
+  if (route.hash === '#webhooks' || route.hash === '#deliveries' || route.query.failed === '1') {
+    return 'alerts'
+  }
+  const t = route.query.tab
+  if (t === 'alerts' || t === 'backup' || t === 'security' || t === 'general') return t
+  return 'general'
+}
+const activeTab = ref<SettingsTab>(resolveTabFromRoute())
+watch(
+  () => [route.query.tab, route.query.failed, route.hash],
+  () => {
+    activeTab.value = resolveTabFromRoute()
+  },
+)
+function switchSettingsTab(tab: SettingsTab) {
+  activeTab.value = tab
+  void router.replace({ query: { ...route.query, tab }, hash: '' })
+}
 
 // ============================================================================
 // Scheduler & Log Retention
@@ -74,11 +96,7 @@ async function loadSettings() {
   }
 }
 
-async function saveSettings() {
-  if (!settingsLoaded.value || settingsSaving.value) return
-  const keep = Number(settingsForm.snapshot_keep)
-  if (keep > 0 && (!savedKeep.value || keep < savedKeep.value) &&
-    !confirm(`今后清理时，每台主机将按最近 ${keep} 份快照保留，额外保留必要的恢复版本。确认启用清理吗？`)) return
+async function doSaveSettings(keep: number) {
   settingsSaving.value = true
   try {
     const updated = await updateSettings({
@@ -97,6 +115,22 @@ async function saveSettings() {
   } finally {
     settingsSaving.value = false
   }
+}
+
+async function saveSettings() {
+  if (!settingsLoaded.value || settingsSaving.value) return
+  const keep = Number(settingsForm.snapshot_keep)
+  if (keep > 0 && (!savedKeep.value || keep < savedKeep.value)) {
+    openActionConfirm(
+      '启用快照保留清理',
+      `今后清理时，每台主机将按最近 ${keep} 份快照保留（额外保留最近基线、可用版本和未确认快照）。确认保存吗？`,
+      '确认保存',
+      false,
+      () => doSaveSettings(keep),
+    )
+    return
+  }
+  await doSaveSettings(keep)
 }
 
 async function handlePruneLogs() {
@@ -348,12 +382,7 @@ const restoreFile = ref<File | null>(null)
 const restoreResult = ref<RestoreResult | null>(null)
 const restoreConfirmOpen = ref(false)
 
-async function handleExportBackup() {
-  if (exportingBackup.value || restoringBackup.value) return
-  const size = new TextEncoder().encode(exportPass.value).length
-  if (size && (size < 10 || size > 1024)) return showToast('warning', '备份口令应为 10 至 1024 字节')
-  if (exportPass.value !== exportCheck.value) return showToast('warning', '两次输入的口令不一致')
-  if (!confirm(`将导出数据库、主加密密钥和证书私钥。${size ? '请单独妥善保管口令，遗失后无法解密。' : '本次备份未加密，请确保保存位置安全。'}确认导出吗？`)) return
+async function doExportBackup() {
   exportingBackup.value = true
   exportProgress.value = 0
   try {
@@ -366,6 +395,22 @@ async function handleExportBackup() {
   } finally {
     exportingBackup.value = false
   }
+}
+
+async function handleExportBackup() {
+  if (exportingBackup.value || restoringBackup.value) return
+  const size = new TextEncoder().encode(exportPass.value).length
+  if (size && (size < 10 || size > 1024)) return showToast('warning', '备份口令应为 10 至 1024 字节')
+  if (exportPass.value !== exportCheck.value) return showToast('warning', '两次输入的口令不一致')
+  openActionConfirm(
+    '导出完整备份',
+    size
+      ? '将导出加密备份（.age），内含数据库、主密钥与证书私钥。请单独妥善保管口令，遗失后无法解密。确认导出吗？'
+      : '将导出未加密备份（.tar.gz），内含数据库、主密钥与证书私钥，请确保保存位置安全。确认导出吗？',
+    '确认导出',
+    !size,
+    doExportBackup,
+  )
 }
 
 function handleRestoreFileSelect(e: Event) {
@@ -407,8 +452,42 @@ async function confirmRestore() {
 }
 
 // ============================================================================
-// Delete Confirm
+// Action & Delete Confirm
 // ============================================================================
+const actionConfirmOpen = ref(false)
+const actionConfirmTitle = ref('')
+const actionConfirmMessage = ref('')
+const actionConfirmText = ref('确认')
+const actionConfirmDanger = ref(false)
+const actionConfirmLoading = ref(false)
+let pendingActionFn: (() => Promise<void>) | null = null
+
+function openActionConfirm(
+  title: string,
+  message: string,
+  confirmText: string,
+  danger: boolean,
+  fn: () => Promise<void>,
+) {
+  actionConfirmTitle.value = title
+  actionConfirmMessage.value = message
+  actionConfirmText.value = confirmText
+  actionConfirmDanger.value = danger
+  pendingActionFn = fn
+  actionConfirmOpen.value = true
+}
+
+async function runActionConfirm() {
+  if (!pendingActionFn) return
+  actionConfirmLoading.value = true
+  try {
+    await pendingActionFn()
+    actionConfirmOpen.value = false
+  } finally {
+    actionConfirmLoading.value = false
+  }
+}
+
 const deleteConfirmOpen = ref(false)
 const deleteTargetWebhook = ref<WebhookDTO | null>(null)
 const deleteLoading = ref(false)
@@ -440,17 +519,38 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="space-y-6">
-    <div>
-      <h1 class="text-2xl font-bold tracking-tight text-slate-900">系统设置</h1>
-      <p class="mt-1 text-sm text-slate-500">
-        配置每日续期巡检计划、日志清理策略、Webhook 告警通知、管理员密码及备份迁移
-      </p>
+  <div class="space-y-5">
+    <h1 class="text-2xl font-bold tracking-tight text-slate-900">系统设置</h1>
+
+    <!-- 4-Tab Navigation -->
+    <div class="overflow-x-auto border-b border-slate-200">
+      <div class="flex min-w-max gap-5 sm:gap-7">
+        <button
+          v-for="tab in [
+            { id: 'general', label: '常规与调度', icon: Clock },
+            { id: 'alerts', label: '告警与投递', icon: Bell },
+            { id: 'backup', label: '备份与恢复', icon: HardDriveDownload },
+            { id: 'security', label: '安全与密码', icon: KeyRound },
+          ] as const"
+          :key="tab.id"
+          type="button"
+          class="inline-flex shrink-0 items-center gap-2 border-b-2 pb-3 text-sm font-semibold transition"
+          :class="
+            activeTab === tab.id
+              ? 'border-indigo-600 text-indigo-600'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
+          "
+          @click="switchSettingsTab(tab.id)"
+        >
+          <component :is="tab.icon" class="h-4 w-4" />
+          {{ tab.label }}
+        </button>
+      </div>
     </div>
 
-    <div class="grid gap-6 lg:grid-cols-2">
-      <!-- Scheduler & Log Retention -->
-      <section class="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+    <!-- Tab 1: General & Scheduler + Storage -->
+    <div v-if="activeTab === 'general'" class="space-y-5">
+      <section class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
         <div class="mb-5 flex items-center gap-2.5">
           <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
             <Clock class="h-5 w-5" />
@@ -464,7 +564,7 @@ onMounted(() => {
         <button v-if="!settingsLoading && !settingsLoaded" class="text-sm text-indigo-700" type="button" @click="loadSettings">读取设置失败，点击重试</button>
         <form class="space-y-4" @submit.prevent="saveSettings">
           <fieldset :disabled="settingsSaving || !settingsLoaded">
-          <div class="grid gap-4 sm:grid-cols-2">
+          <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <div>
               <div class="mb-1 flex items-center justify-between gap-2">
                 <label for="setting-inspect-time" class="block text-xs font-medium text-slate-700">每日巡检时刻 (HH:MM)</label>
@@ -490,13 +590,6 @@ onMounted(() => {
                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none"
               />
             </div>
-            <div
-              v-if="settingsForm.renew_before_days > 60"
-              class="sm:col-span-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
-            >
-              <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-              <span>提前续期天数高于 60 天时可能导致 90 天有效期证书频繁触发续期，建议设为 15~30 天。</span>
-            </div>
             <div>
               <label for="setting-warn-days" class="mb-1 block text-xs font-medium text-slate-700">临期告警阈值（天）</label>
               <input
@@ -507,6 +600,13 @@ onMounted(() => {
                 max="365"
                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none"
               />
+            </div>
+            <div
+              v-if="settingsForm.renew_before_days > 60"
+              class="sm:col-span-2 lg:col-span-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+            >
+              <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <span>提前续期天数高于 60 天时可能导致 90 天有效期证书频繁触发续期，建议设为 15~30 天。</span>
             </div>
             <div>
               <label for="setting-log-days" class="mb-1 block text-xs font-medium text-slate-700">日志保留天数</label>
@@ -519,7 +619,7 @@ onMounted(() => {
                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none"
               />
             </div>
-            <div class="sm:col-span-2">
+            <div>
               <label for="setting-log-rows" class="mb-1 block text-xs font-medium text-slate-700">单表最大日志保留行数</label>
               <input
                 id="setting-log-rows"
@@ -530,12 +630,11 @@ onMounted(() => {
                 class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none"
               />
             </div>
-          </div>
-
-          <div class="mt-4">
-            <label for="setting-snapshots" class="mb-1 block text-xs font-medium text-slate-700">每台主机保留快照数</label>
-            <input id="setting-snapshots" v-model.number="settingsForm.snapshot_keep" type="number" required min="0" max="10000" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-            <p class="mt-1 text-xs leading-relaxed text-slate-600">0 表示不清理。启用后仍保留最近基线、可用版本和状态未确认的快照。</p>
+            <div>
+              <label for="setting-snapshots" class="mb-1 block text-xs font-medium text-slate-700">每台主机保留快照数</label>
+              <input id="setting-snapshots" v-model.number="settingsForm.snapshot_keep" type="number" required min="0" max="10000" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-indigo-500 focus:outline-none" />
+              <p class="mt-1 text-[11px] text-slate-500">0 表示不清理；保留最近基线与可用版本。</p>
+            </div>
           </div>
           </fieldset>
 
@@ -569,230 +668,126 @@ onMounted(() => {
         </div>
       </section>
 
-      <!-- Admin Password Change -->
-      <section class="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
-        <div class="mb-5 flex items-center gap-2.5">
-          <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-50 text-sky-600">
-            <KeyRound class="h-5 w-5" />
-          </div>
-          <div>
-            <h2 class="text-base font-semibold text-slate-900">管理员密码修改</h2>
-            <p class="text-xs text-slate-500">使用 Argon2id 哈希存储，修改后其他会话自动失效</p>
-          </div>
-        </div>
-
-        <form class="space-y-4" @submit.prevent="submitPasswordChange">
-          <div>
-            <label for="pwd-current" class="mb-1 block text-xs font-medium text-slate-700">当前密码</label>
-            <div class="relative">
-              <input
-                id="pwd-current"
-                v-model="pwdForm.current_password"
-                :type="showCurrentPwd ? 'text' : 'password'"
-                autocomplete="current-password"
-                class="w-full rounded-lg border border-slate-300 py-2 pl-3 pr-9 text-sm focus:border-indigo-500 focus:outline-none"
-              />
-              <button
-                type="button"
-                :aria-label="showCurrentPwd ? '隐藏当前密码' : '显示当前密码'"
-                class="absolute inset-y-0 right-0 flex items-center pr-2.5 text-slate-400 hover:text-slate-600"
-                @click="showCurrentPwd = !showCurrentPwd"
-              >
-                <EyeOff v-if="showCurrentPwd" class="h-4 w-4" />
-                <Eye v-else class="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-          <div>
-            <div class="mb-1 flex items-center justify-between">
-              <label for="pwd-new" class="block text-xs font-medium text-slate-700">新密码（至少 8 位）</label>
-              <span
-                v-if="pwdForm.new_password"
-                class="text-[11px]"
-                :class="pwdForm.new_password.length >= 8 ? 'text-emerald-600' : 'text-amber-600'"
-              >
-                {{ pwdForm.new_password.length >= 8 ? '长度符合要求' : `还差 ${8 - pwdForm.new_password.length} 位` }}
-              </span>
-            </div>
-            <div class="relative">
-              <input
-                id="pwd-new"
-                v-model="pwdForm.new_password"
-                :type="showNewPwd ? 'text' : 'password'"
-                autocomplete="new-password"
-                class="w-full rounded-lg border border-slate-300 py-2 pl-3 pr-9 text-sm focus:border-indigo-500 focus:outline-none"
-              />
-              <button
-                type="button"
-                :aria-label="showNewPwd ? '隐藏新密码' : '显示新密码'"
-                class="absolute inset-y-0 right-0 flex items-center pr-2.5 text-slate-400 hover:text-slate-600"
-                @click="showNewPwd = !showNewPwd"
-              >
-                <EyeOff v-if="showNewPwd" class="h-4 w-4" />
-                <Eye v-else class="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-          <div>
-            <label for="pwd-confirm" class="mb-1 block text-xs font-medium text-slate-700">确认新密码</label>
-            <div class="relative">
-              <input
-                id="pwd-confirm"
-                v-model="pwdForm.confirm_password"
-                :type="showConfirmPwd ? 'text' : 'password'"
-                autocomplete="new-password"
-                class="w-full rounded-lg border border-slate-300 py-2 pl-3 pr-9 text-sm focus:border-indigo-500 focus:outline-none"
-              />
-              <button
-                type="button"
-                :aria-label="showConfirmPwd ? '隐藏确认密码' : '显示确认密码'"
-                class="absolute inset-y-0 right-0 flex items-center pr-2.5 text-slate-400 hover:text-slate-600"
-                @click="showConfirmPwd = !showConfirmPwd"
-              >
-                <EyeOff v-if="showConfirmPwd" class="h-4 w-4" />
-                <Eye v-else class="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-
-          <div class="flex justify-end border-t border-slate-100 pt-4">
-            <button
-              type="submit"
-              :disabled="pwdSaving"
-              class="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-            >
-              {{ pwdSaving ? '提交中...' : '更新密码' }}
-            </button>
-          </div>
-        </form>
-      </section>
+      <OperationsPanel ref="operations" section="storage" />
     </div>
 
-    <!-- Webhooks Manager -->
-    <section id="webhooks" class="rounded-xl border border-slate-200 bg-white shadow-sm">
-      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-6 py-4">
-        <div class="flex items-center gap-2.5">
-          <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-50 text-amber-600">
-            <Bell class="h-5 w-5" />
+    <!-- Tab 2: Alerts & Deliveries -->
+    <div v-else-if="activeTab === 'alerts'" class="space-y-5">
+      <section id="webhooks" class="rounded-xl border border-slate-200 bg-white shadow-sm">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 sm:px-6">
+          <div class="flex items-center gap-2.5">
+            <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-50 text-amber-600">
+              <Bell class="h-5 w-5" />
+            </div>
+            <h2 class="text-base font-semibold text-slate-900">Webhook 告警配置</h2>
           </div>
-          <div>
-            <h2 class="text-base font-semibold text-slate-900">通用 Webhook 告警配置</h2>
-            <p class="text-xs text-slate-500">支持加密请求头、HMAC-SHA256 签名与 5 类标准运维事件</p>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+            @click="openCreateWebhook"
+          >
+            <Plus class="h-4 w-4" />
+            新增 Webhook
+          </button>
+        </div>
+
+        <div v-if="webhooksLoading && webhooks.length === 0" class="p-8 text-center text-sm text-slate-500">
+          正在加载 Webhook 配置...
+        </div>
+        <div v-else-if="webhooks.length === 0" class="p-10 text-center text-sm text-slate-500">
+          尚未配置 Webhook 端点
+        </div>
+        <div v-else class="divide-y divide-slate-100">
+          <div
+            v-for="wh in webhooks"
+            :key="wh.id"
+            class="flex flex-col gap-3 px-5 py-4 sm:px-6 lg:flex-row lg:items-center lg:justify-between"
+          >
+            <div class="min-w-0 flex-1 space-y-1.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-semibold text-slate-900">{{ wh.name }}</span>
+                <StatusBadge :status="wh.enabled ? 'active' : 'stopped'" :label="wh.enabled ? '已启用' : '已停用'" />
+                <span v-if="wh.has_secret" class="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                  HMAC 签名
+                </span>
+                <span
+                  v-if="wh.header_keys && wh.header_keys.length > 0"
+                  class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600"
+                >
+                  Headers: {{ wh.header_keys.join(', ') }}
+                </span>
+              </div>
+              <div class="truncate font-mono text-xs text-slate-500">{{ wh.url }}</div>
+              <div class="flex flex-wrap gap-1.5 pt-0.5">
+                <span
+                  v-for="ev in wh.events"
+                  :key="ev"
+                  class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                >
+                  {{ ev }}
+                </span>
+              </div>
+              <div v-if="wh.last_triggered_at || wh.last_error" class="text-xs text-slate-500 tabular-nums">
+                上次触发: {{ formatDateTime(wh.last_triggered_at) }}
+                <span v-if="wh.last_status_code" class="ml-2 font-mono">HTTP {{ wh.last_status_code }}</span>
+                <span v-if="wh.last_error" class="ml-2 text-rose-600">错误: {{ wh.last_error }}</span>
+              </div>
+            </div>
+
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <button
+                type="button"
+                :disabled="testingWebhookId === wh.id"
+                class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                @click="handleTestWebhook(wh)"
+              >
+                <Send class="h-3.5 w-3.5" />
+                {{ testingWebhookId === wh.id ? '发送中...' : '测试发送' }}
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                @click="openEditWebhook(wh)"
+              >
+                <Edit3 class="h-3.5 w-3.5" />
+                编辑
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50"
+                @click="requestDeleteWebhook(wh)"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+                删除
+              </button>
+            </div>
           </div>
         </div>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
-          @click="openCreateWebhook"
-        >
-          <Plus class="h-4 w-4" />
-          新增 Webhook
-        </button>
-      </div>
+      </section>
 
-      <div v-if="webhooksLoading && webhooks.length === 0" class="p-8 text-center text-sm text-slate-500">
-        正在加载 Webhook 配置...
-      </div>
-      <div v-else-if="webhooks.length === 0" class="p-10 text-center text-sm text-slate-500">
-        尚未配置 Webhook 端点，点击右上角新增告警通知目标
-      </div>
-      <div v-else class="divide-y divide-slate-100">
-        <div
-          v-for="wh in webhooks"
-          :key="wh.id"
-          class="flex flex-col gap-3 px-6 py-4 lg:flex-row lg:items-center lg:justify-between"
-        >
-          <div class="min-w-0 flex-1 space-y-1.5">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="text-sm font-semibold text-slate-900">{{ wh.name }}</span>
-              <StatusBadge :status="wh.enabled ? 'active' : 'stopped'" :label="wh.enabled ? '已启用' : '已停用'" />
-              <span v-if="wh.has_secret" class="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
-                HMAC 签名
-              </span>
-              <span
-                v-if="wh.header_keys && wh.header_keys.length > 0"
-                class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600"
-              >
-                Headers: {{ wh.header_keys.join(', ') }}
-              </span>
-            </div>
-            <div class="truncate font-mono text-xs text-slate-500">{{ wh.url }}</div>
-            <div class="flex flex-wrap gap-1.5 pt-0.5">
-              <span
-                v-for="ev in wh.events"
-                :key="ev"
-                class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700"
-              >
-                {{ ev }}
-              </span>
-            </div>
-            <div v-if="wh.last_triggered_at || wh.last_error" class="text-xs text-slate-500 tabular-nums">
-              上次触发: {{ formatDateTime(wh.last_triggered_at) }}
-              <span v-if="wh.last_status_code" class="ml-2 font-mono">HTTP {{ wh.last_status_code }}</span>
-              <span v-if="wh.last_error" class="ml-2 text-rose-600">错误: {{ wh.last_error }}</span>
-            </div>
-          </div>
+      <OperationsPanel section="deliveries" />
+    </div>
 
-          <div class="flex shrink-0 flex-wrap items-center gap-2">
-            <button
-              type="button"
-              :disabled="testingWebhookId === wh.id"
-              class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
-              @click="handleTestWebhook(wh)"
-            >
-              <Send class="h-3.5 w-3.5" />
-              {{ testingWebhookId === wh.id ? '发送中...' : '测试发送' }}
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              @click="openEditWebhook(wh)"
-            >
-              <Edit3 class="h-3.5 w-3.5" />
-              编辑
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50"
-              @click="requestDeleteWebhook(wh)"
-            >
-              <Trash2 class="h-3.5 w-3.5" />
-              删除
-            </button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <OperationsPanel ref="operations" />
-
-    <!-- Backup & Restore -->
-    <section class="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
-      <div class="mb-5 flex items-center gap-2.5">
+    <!-- Tab 3: Backup & Restore -->
+    <section v-else-if="activeTab === 'backup'" class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+      <div class="mb-4 flex items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600">
           <HardDriveDownload class="h-5 w-5" />
         </div>
-        <div>
-          <h2 class="text-base font-semibold text-slate-900">一键完整备份与恢复</h2>
-          <p class="text-xs text-slate-500">
-            导出包包含一致性 SQLite 快照（已清除会话）、主加密密钥、CA 密钥与所有已签发证书
-          </p>
-        </div>
+        <h2 class="text-base font-semibold text-slate-900">完整备份与恢复</h2>
       </div>
 
-      <div class="grid gap-6 md:grid-cols-2">
+      <div class="mb-5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+        <span>备份包含 SQLite 快照、主加密密钥、CA 密钥与证书私钥（不含登录会话）。建议设口令加密并离线保管。</span>
+      </div>
+
+      <div class="grid gap-5 md:grid-cols-2">
         <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
           <h3 class="text-sm font-semibold text-slate-900">导出备份包</h3>
-          <p class="mt-1 text-xs leading-relaxed text-slate-500">
-            生成完整 <code>.tar.gz</code> 归档（含 SHA-256 校验清单），可用于跨主机迁移或灾备还原。
-          </p>
-          <div class="mt-2.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
-            <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
-            <span>备份包内含主加密密钥、CA 账户私钥与证书私钥，请务必离线加密保存，切勿上传至公开网盘。</span>
-          </div>
-          <div class="mt-4 space-y-2 text-xs font-medium text-slate-700">
-            <label class="block" for="backup-password">备份加密口令（可选，至少 10 字节）</label>
-            <input id="backup-password" v-model="exportPass" type="password" autocomplete="new-password" placeholder="留空导出未加密的 .tar.gz"
+          <div class="mt-3 space-y-2 text-xs font-medium text-slate-700">
+            <label class="block" for="backup-password">加密口令（可选，10 至 1024 字节）</label>
+            <input id="backup-password" v-model="exportPass" type="password" autocomplete="new-password" placeholder="留空导出未加密 .tar.gz"
               :disabled="exportingBackup" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
             <template v-if="exportPass || exportCheck">
               <label class="block" for="backup-check">再次输入口令</label>
@@ -814,8 +809,8 @@ onMounted(() => {
 
         <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
           <h3 class="text-sm font-semibold text-slate-900">上传并恢复备份</h3>
-          <p class="mt-1 text-xs leading-relaxed text-slate-500">
-            恢复前将自动校验归档安全性与主密钥一致性，原数据备份至 <code>pre_restore_*</code>，恢复后需使用备份中的管理员密码重新登录。
+          <p class="mt-1 text-xs text-slate-500">
+            原数据留存至 <code>pre_restore_*</code>，恢复后需用备份中的密码重新登录。
           </p>
           <div class="mt-3 flex min-w-0 flex-col items-start gap-2.5">
             <label for="restore-file" class="text-xs font-medium text-slate-700">选择 .tar.gz、.tgz 或 .age 备份</label>
@@ -846,11 +841,109 @@ onMounted(() => {
       </div>
     </section>
 
+    <!-- Tab 4: Security & Password -->
+    <section v-else class="max-w-xl rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+      <div class="mb-5 flex items-center gap-2.5">
+        <div class="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-50 text-sky-600">
+          <KeyRound class="h-5 w-5" />
+        </div>
+        <div>
+          <h2 class="text-base font-semibold text-slate-900">管理员密码修改</h2>
+          <p class="text-xs text-slate-500">修改后其他会话将自动失效</p>
+        </div>
+      </div>
+
+      <form class="space-y-4" @submit.prevent="submitPasswordChange">
+        <div>
+          <label for="pwd-current" class="mb-1 block text-xs font-medium text-slate-700">当前密码</label>
+          <div class="relative">
+            <input
+              id="pwd-current"
+              v-model="pwdForm.current_password"
+              :type="showCurrentPwd ? 'text' : 'password'"
+              autocomplete="current-password"
+              class="w-full rounded-lg border border-slate-300 py-2 pl-3 pr-9 text-sm focus:border-indigo-500 focus:outline-none"
+            />
+            <button
+              type="button"
+              :aria-label="showCurrentPwd ? '隐藏当前密码' : '显示当前密码'"
+              class="absolute inset-y-0 right-0 flex items-center pr-2.5 text-slate-400 hover:text-slate-600"
+              @click="showCurrentPwd = !showCurrentPwd"
+            >
+              <EyeOff v-if="showCurrentPwd" class="h-4 w-4" />
+              <Eye v-else class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+        <div>
+          <div class="mb-1 flex items-center justify-between">
+            <label for="pwd-new" class="block text-xs font-medium text-slate-700">新密码（至少 8 位）</label>
+            <span
+              v-if="pwdForm.new_password"
+              class="text-[11px]"
+              :class="pwdForm.new_password.length >= 8 ? 'text-emerald-600' : 'text-amber-600'"
+            >
+              {{ pwdForm.new_password.length >= 8 ? '长度符合要求' : `还差 ${8 - pwdForm.new_password.length} 位` }}
+            </span>
+          </div>
+          <div class="relative">
+            <input
+              id="pwd-new"
+              v-model="pwdForm.new_password"
+              :type="showNewPwd ? 'text' : 'password'"
+              autocomplete="new-password"
+              class="w-full rounded-lg border border-slate-300 py-2 pl-3 pr-9 text-sm focus:border-indigo-500 focus:outline-none"
+            />
+            <button
+              type="button"
+              :aria-label="showNewPwd ? '隐藏新密码' : '显示新密码'"
+              class="absolute inset-y-0 right-0 flex items-center pr-2.5 text-slate-400 hover:text-slate-600"
+              @click="showNewPwd = !showNewPwd"
+            >
+              <EyeOff v-if="showNewPwd" class="h-4 w-4" />
+              <Eye v-else class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+        <div>
+          <label for="pwd-confirm" class="mb-1 block text-xs font-medium text-slate-700">确认新密码</label>
+          <div class="relative">
+            <input
+              id="pwd-confirm"
+              v-model="pwdForm.confirm_password"
+              :type="showConfirmPwd ? 'text' : 'password'"
+              autocomplete="new-password"
+              class="w-full rounded-lg border border-slate-300 py-2 pl-3 pr-9 text-sm focus:border-indigo-500 focus:outline-none"
+            />
+            <button
+              type="button"
+              :aria-label="showConfirmPwd ? '隐藏确认密码' : '显示确认密码'"
+              class="absolute inset-y-0 right-0 flex items-center pr-2.5 text-slate-400 hover:text-slate-600"
+              @click="showConfirmPwd = !showConfirmPwd"
+            >
+              <EyeOff v-if="showConfirmPwd" class="h-4 w-4" />
+              <Eye v-else class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div class="flex justify-end border-t border-slate-100 pt-4">
+          <button
+            type="submit"
+            :disabled="pwdSaving"
+            class="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+          >
+            {{ pwdSaving ? '提交中...' : '更新密码' }}
+          </button>
+        </div>
+      </form>
+    </section>
+
     <!-- Create / Edit Webhook Modal -->
     <ModalDialog
       :open="webhookModalOpen"
       :title="editingWebhook ? '编辑 Webhook' : '新增 Webhook'"
-      :subtitle="editingWebhook ? '编辑时 Headers 与 HMAC Secret 留空则保持原加密值不变' : '配置 HTTP 回调端点与订阅事件，保存后可点击「测试发送」验证接收'"
+      :subtitle="editingWebhook ? 'Headers 与密钥留空保留原值' : ''"
       max-width="xl"
       @close="webhookModalOpen = false"
     >
@@ -1000,6 +1093,18 @@ onMounted(() => {
         </button>
       </template>
     </ModalDialog>
+
+    <!-- Action Confirm -->
+    <ConfirmDialog
+      :open="actionConfirmOpen"
+      :title="actionConfirmTitle"
+      :message="actionConfirmMessage"
+      :confirm-text="actionConfirmText"
+      :danger="actionConfirmDanger"
+      :loading="actionConfirmLoading"
+      @confirm="runActionConfirm"
+      @cancel="actionConfirmOpen = false"
+    />
 
     <!-- Confirm Restore -->
     <ConfirmDialog

@@ -142,6 +142,18 @@ func runMigrations(sqlDB *sql.DB) error {
 	`); err != nil {
 		return fmt.Errorf("repair local host check status: %w", err)
 	}
+
+	// Ensure existing v2 databases include reload_webhook_url in deployment_changed trigger.
+	if _, err := sqlDB.Exec(`
+		DROP TRIGGER IF EXISTS deployment_changed;
+		CREATE TRIGGER deployment_changed AFTER UPDATE OF enabled,template,fullchain_path,privkey_path,issuer_path,reload_mode,reload_command,reload_webhook_url,tls_verify_enabled,tls_verify_host,tls_verify_port,tls_verify_sni ON deployments
+		WHEN OLD.enabled<>NEW.enabled OR OLD.template<>NEW.template OR OLD.fullchain_path<>NEW.fullchain_path OR OLD.privkey_path<>NEW.privkey_path OR OLD.issuer_path<>NEW.issuer_path OR OLD.reload_mode<>NEW.reload_mode OR OLD.reload_command<>NEW.reload_command OR OLD.reload_webhook_url<>NEW.reload_webhook_url OR OLD.tls_verify_enabled<>NEW.tls_verify_enabled OR OLD.tls_verify_host<>NEW.tls_verify_host OR OLD.tls_verify_port<>NEW.tls_verify_port OR OLD.tls_verify_sni<>NEW.tls_verify_sni
+		BEGIN
+		 UPDATE deployments SET last_status='pending',sync_state='pending',last_error='',last_cert_fingerprint='' WHERE id=NEW.id;
+		END;
+	`); err != nil {
+		return fmt.Errorf("refresh deployment_changed trigger: %w", err)
+	}
 	return nil
 }
 

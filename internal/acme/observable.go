@@ -519,9 +519,6 @@ func (p *ObservableDNSProvider) PreCheck(domain, fqdn, value string, authCheck d
 	}
 
 	ok, err := WaitDNSPropagation(p.ctx, p.propCfg, fqdn, value, authCheck, p.tracker)
-	if err != nil {
-		return true, err
-	}
 	if err != nil || !ok {
 		return false, err
 	}

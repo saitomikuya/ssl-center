@@ -204,8 +204,19 @@ async function handleSetDefaultCA(item: CAAccountDTO) {
   }
 }
 
-function confirmKeyExport(account: (typeof caList.value)[number]) {
-  if (window.confirm('即将读取此 CA 账户的 ACME 账户私钥。仅在安全环境中查看，导出操作将记录在审计日志中。')) void handleExportCAKey(account)
+const exportKeyConfirmOpen = ref(false)
+const pendingExportCA = ref<CAAccountDTO | null>(null)
+
+function confirmKeyExport(account: CAAccountDTO) {
+  pendingExportCA.value = account
+  exportKeyConfirmOpen.value = true
+}
+
+function proceedKeyExport() {
+  const account = pendingExportCA.value
+  exportKeyConfirmOpen.value = false
+  pendingExportCA.value = null
+  if (account) void handleExportCAKey(account)
 }
 
 async function handleExportCAKey(item: CAAccountDTO) {
@@ -569,13 +580,8 @@ onMounted(() => {
 <template>
   <div class="space-y-6">
     <!-- Header -->
-    <div class="flex flex-wrap items-center justify-between gap-4">
-      <div>
-        <h1 class="text-2xl font-bold tracking-tight text-slate-900">凭据中心</h1>
-        <p class="mt-1 text-sm text-slate-500">
-          集中管理 ACME CA 账户（Let's Encrypt / GTS）与多账号 DNS 解析凭据
-        </p>
-      </div>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <h1 class="text-2xl font-bold tracking-tight text-slate-900">凭据中心</h1>
       <div class="flex items-center gap-2">
         <button
           v-if="activeTab === 'ca'"
@@ -702,10 +708,21 @@ onMounted(() => {
                 <dt class="text-slate-400">联系邮箱</dt>
                 <dd class="font-medium text-slate-800">{{ ca.email }}</dd>
               </div>
-              <div class="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-2">
+              <div class="flex min-w-0 flex-col gap-1 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
                 <dt class="shrink-0 text-slate-400">Account URI</dt>
-                <dd class="break-all font-mono text-[11px] text-slate-600" :title="ca.account_uri">
-                  {{ ca.account_uri || '—' }}
+                <dd class="flex min-w-0 items-center gap-1.5">
+                  <span class="min-w-0 truncate font-mono text-[11px] text-slate-600" :title="ca.account_uri">
+                    {{ ca.account_uri || '—' }}
+                  </span>
+                  <button
+                    v-if="ca.account_uri"
+                    type="button"
+                    aria-label="复制 Account URI"
+                    class="shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                    @click="copyToClipboard(ca.account_uri).then((ok) => showToast(ok ? 'success' : 'error', ok ? '已复制 Account URI' : '复制失败'))"
+                  >
+                    <Copy class="h-3 w-3" />
+                  </button>
                 </dd>
               </div>
               <div class="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-2">
@@ -806,9 +823,6 @@ onMounted(() => {
                   <span v-if="dns.region" class="rounded bg-slate-100 px-2 py-0.5 font-mono text-slate-600">
                     {{ formatHuaweiRegionLabel(dns.region) }}
                   </span>
-                  <span v-if="dns.has_secret" class="rounded bg-emerald-50 px-2 py-0.5 text-emerald-700">
-                    密钥已加密存储
-                  </span>
                 </div>
               </div>
             </div>
@@ -861,7 +875,7 @@ onMounted(() => {
     <ModalDialog
       :open="caModalOpen"
       :title="caEditing ? '编辑 CA 账户' : '新建 CA 账户'"
-      :subtitle="caEditing ? '可修改账户名称、联系邮箱及默认账户设置' : '支持 Let\'s Encrypt 免 EAB 注册与 Google Trust Services EAB / acme.key 导入'"
+      :subtitle="caEditing ? '' : '支持 Let\'s Encrypt 与 GTS'"
       max-width="lg"
       @close="caModalOpen = false"
     >
@@ -1017,7 +1031,6 @@ onMounted(() => {
     <ModalDialog
       :open="exportKeyModalOpen"
       title="导出 ACME 账户密钥 (acme.key)"
-      subtitle="请妥善保管导出的私钥，可用于在其他实例免 EAB 恢复同账户"
       max-width="xl"
       @close="exportKeyModalOpen = false"
     >
@@ -1060,7 +1073,7 @@ onMounted(() => {
     <ModalDialog
       :open="dnsModalOpen"
       :title="dnsEditing ? '编辑 DNS 凭据' : '新建 DNS 凭据'"
-      :subtitle="dnsEditing ? '编辑时密钥留空表示保持原加密值不变，保存前可先测试连通性' : '支持 Cloudflare 与华为云多账号配置，保存前可直接测试 API 连通性与可见域名'"
+      :subtitle="dnsEditing ? '密钥留空则保留原值' : ''"
       max-width="lg"
       @close="dnsModalOpen = false"
     >
@@ -1269,7 +1282,6 @@ onMounted(() => {
     <ModalDialog
       :open="dnsTestModalOpen"
       :title="`测试 DNS 凭据 — ${dnsTestingTarget?.name || ''}`"
-      subtitle="验证 API 连通性、拉取可见 Zone 并测试最长后缀自动匹配"
       max-width="xl"
       @close="dnsTestModalOpen = false"
     >
@@ -1361,6 +1373,16 @@ onMounted(() => {
         </button>
       </template>
     </ModalDialog>
+
+    <!-- Export CA Key Confirmation -->
+    <ConfirmDialog
+      :open="exportKeyConfirmOpen"
+      title="导出 ACME 账户私钥"
+      message="即将读取该 CA 账户的 ACME 私钥明文，请仅在安全环境中查看。此操作将记录到审计日志。"
+      confirm-text="确认导出"
+      @confirm="proceedKeyExport"
+      @cancel="exportKeyConfirmOpen = false; pendingExportCA = null"
+    />
 
     <!-- Delete Confirmation -->
     <ConfirmDialog
